@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from config import HH_ACCESS_TOKEN, HH_USER_AGENT
-from parsers import common
+from parsers import cities, common
 
 logger = logging.getLogger(__name__)
 
@@ -27,31 +27,6 @@ HH_WEB_SEARCH_URL = "https://hh.ru/search/resume"
 HH_BASE = "https://hh.ru"
 
 SOURCE = "HH.ru"
-
-# Fast path for common cities; anything else is resolved dynamically.
-HH_AREA_IDS: dict[str, int] = {
-    "москва": 1,
-    "moscow": 1,
-    "санкт-петербург": 2,
-    "спб": 2,
-    "питер": 2,
-    "saint petersburg": 2,
-    "екатеринбург": 3,
-    "новосибирск": 4,
-    "иркутск": 35,
-    "казань": 88,
-    "нижний новгород": 66,
-    "челябинск": 104,
-    "самара": 78,
-    "омск": 68,
-    "ростов-на-дону": 76,
-    "уфа": 99,
-    "красноярск": 54,
-    "воронеж": 26,
-    "пермь": 72,
-    "волгоград": 24,
-    "краснодар": 53,
-}
 
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
@@ -79,7 +54,7 @@ async def _resolve_area(
     if key in _area_cache:
         return _area_cache[key]
 
-    area = HH_AREA_IDS.get(key)
+    area = cities.city_area(city)
     if area is None:
         area = await _lookup_area(session, city)
 
@@ -123,7 +98,7 @@ async def search_resumes(
 
     session = common.new_session()
     try:
-        area = await _resolve_area(session, filters.get("city"))
+        area = await _resolve_area(session, cities.recover_city(filters))
         for phrase in phrases:
             if len(results) >= limit:
                 break
