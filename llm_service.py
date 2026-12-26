@@ -135,6 +135,7 @@ def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "experience_years": resume.get("experience_years"),
                 "skills": resume.get("skills"),
                 "about": resume.get("about"),
+                "source": resume.get("source"),
             }
         )
     return compact
@@ -207,6 +208,7 @@ async def score_resumes(
                 "pros": [str(p) for p in (item.get("pros") or [])],
                 "nuances": [str(n) for n in (item.get("nuances") or [])],
                 "resume_url": resume.get("resume_url"),
+                "source": resume.get("source"),
             }
         )
 

@@ -21,9 +21,10 @@ from aiogram.types import (
 )
 
 import db
-import hh_service
 import llm_service
 from config import MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
+from parsers import aggregator
+from parsers.common import source_badge
 
 logger = logging.getLogger(__name__)
 
@@ -217,12 +218,24 @@ async def process_candidate_query(
 
     try:
         filters = await llm_service.parse_user_query(raw_text)
-        raw_resumes = await hh_service.search_resumes(filters)
-        candidates = await llm_service.score_resumes(filters, raw_resumes)
+        result = await aggregator.aggregate_resumes(filters)
     except Exception as exc:  # noqa: BLE001 - keep the bot responsive on failure
         logger.exception("Search pipeline failed for user %s: %s", user_id, exc)
         await status.edit_text(
             "⚠️ Сервис временно недоступен. Попробуйте ещё раз через минуту."
+        )
+        return
+
+    # Nothing was retrieved from any source (likely a temporary IP block):
+    # inform the user and do NOT charge the search.
+    if result.raw_count == 0:
+        await status.delete()
+        await message.answer(
+            "⚠️ Не удалось получить резюме ни с одной площадки — источники "
+            "временно ограничили доступ с нашего сервера.\n\n"
+            "Поиск <b>не списан</b>. Попробуйте, пожалуйста, ещё раз через "
+            "пару минут.",
+            reply_markup=main_menu_keyboard(),
         )
         return
 
@@ -234,16 +247,20 @@ async def process_candidate_query(
 
     await status.delete()
 
-    if not candidates:
+    if not result.candidates:
         await message.answer(
-            "😔 Не удалось найти кандидатов, подходящих под описание.\n\n"
+            "😔 Мы нашли резюме на площадках, но ни одно не подошло под "
+            "описание достаточно хорошо.\n\n"
             "Попробуйте смягчить требования или изменить ключевые навыки.",
             reply_markup=main_menu_keyboard(),
         )
         return
 
-    shown = candidates[:MAX_CANDIDATES]
-    await message.answer(f"✅ Нашли <b>{len(shown)}</b> сильных кандидатов:")
+    shown = result.candidates[:MAX_CANDIDATES]
+    await message.answer(
+        f"✅ Нашли <b>{len(shown)}</b> сильных кандидатов "
+        f"(источники: {escape(', '.join(result.sources)) or '—'}):"
+    )
     for index, candidate in enumerate(shown, start=1):
         await _send_candidate_card(message, index, candidate)
 
@@ -269,9 +286,12 @@ async def _send_candidate_card(
     score = candidate.get("score", 0)
     experience = escape(str(candidate.get("experience") or "—"))
 
+    source = candidate.get("source") or source_badge(str(candidate.get("resume_url") or ""))
+    badge = escape(f"[{source}]")
+
     lines = [
         f"👤 <b>{index}. {name}</b>{age_text}",
-        f"⭐ <b>Оценка: {score}/10</b>",
+        f"{badge} · ⭐ <b>Оценка: {score}/10</b>",
         "",
         f"💼 <b>Опыт:</b> {experience}",
     ]
