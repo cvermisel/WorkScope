@@ -40,6 +40,10 @@ _SCORE_SYSTEM_PROMPT = (
     "salary fit. Never invent facts, and never praise or penalise unstated soft skills (do NOT "
     "claim that someone is \"неконфликтный\" or \"быстро обучаемый\", and do NOT mark them down for "
     "lacking such traits). If a fact is not in the resume, do not mention it. "
+    "SNIPPET MINING RULE: even when the full profile page could not be fetched, mine every "
+    "concrete detail from the resume title and the search snippet — the exact resume title, "
+    "candidate age, desired salary, previous workplaces and months/years of experience — and "
+    "surface them in \"age\", \"experience\" and \"pros\" so the card stays rich and useful. "
     "EXACT MATCH RULE: a genuine match for the requested role in the target city scores 7-10, "
     "based on the enriched profile — solid relevant experience, stable tenure (no endless short "
     "stints) and a salary that fits the budget push the score to the top of that range. "
@@ -60,6 +64,7 @@ _SCORE_SYSTEM_PROMPT = (
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
+    '"age": <candidate age as an integer mined from the title/snippet, or null>, '
     '"pros": ["<concrete extracted fact, e.g. 4 years as a barista, last job at Coffee Bean, '
     'expects 60 000 RUB>", ...], '
     '"risks": ["<factual risk, e.g. frequent job changes or missing required experience>", ...], '

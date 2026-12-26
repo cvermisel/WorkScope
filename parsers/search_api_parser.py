@@ -6,10 +6,14 @@ number of focused queries (fewer Serper credits, one request per board group):
   1. Serper.dev (``SERPER_API_KEY``) when configured;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-The queries deliberately do NOT require the Cyrillic word "резюме": on HH and
-Avito the resume marker lives in the URL slug (``/resume/``, ``/rezume/``) and
-NOT in the page text, so requiring it filtered out most genuine profiles. Only
-real, direct resume links are returned.
+Google treats regional subdomains (``*.hh.ru``, ``*.superjob.ru``,
+``*.zarplata.ru`` ...) as separate from the root domain, so a query pinned to
+``site:hh.ru/resume`` silently excluded every city other than the ones Google
+maps to the root. The queries therefore match the root domain and its regional
+subdomains through ``inurl:`` path markers (``/resume/``, ``/rezume``) instead
+of a fixed subdomain, and the URL validation accepts any regional subdomain.
+This keeps searches working for Moscow, SPb, Irkutsk, Krasnoyarsk, Sochi,
+Vladivostok and small towns alike. Only real, direct resume links are returned.
 """
 
 import logging
@@ -27,13 +31,18 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Focused queries, each covering one board group at once to save Serper credits.
-# The value is the ``num`` (max results) requested for that query. Note the
-# absence of the Cyrillic "резюме" — the resume marker is in the URL slug.
+# Universal queries: each matches the root board domain *and* all its regional
+# subdomains (Google indexes ``*.hh.ru`` separately from ``hh.ru``). ``inurl:``
+# pins the resume path so no fixed subdomain is required, keeping the search
+# nationwide. The value is the ``num`` (max results) requested for that query.
 SERPER_QUERIES: list[tuple[str, int]] = [
-    ("site:hh.ru/resume {role} {city}", 15),
-    ("site:avito.ru {city} rezume {role}", 10),
-    ("(site:rabota.ru/resume OR site:superjob.ru/resume) {role} {city}", 10),
+    ("site:hh.ru inurl:/resume/ {role} {city}", 15),
+    ("site:avito.ru inurl:/rezume {role} {city}", 10),
+    (
+        "резюме {role} {city} "
+        "(site:superjob.ru OR site:rabota.ru OR site:zarplata.ru)",
+        10,
+    ),
 ]
 
 
@@ -53,16 +62,34 @@ def _build_query(template: str, filters: dict[str, Any]) -> str:
     return re.sub(r"\s+", " ", query).strip()
 
 
+def _host_matches(host: str, root: str) -> bool:
+    """True when ``host`` is ``root`` or one of its regional subdomains.
+
+    ``irkutsk.hh.ru``, ``www.hh.ru`` and ``hh.ru`` all match ``hh.ru``;
+    ``not-hh.ru`` does not.
+    """
+    return host == root or host.endswith("." + root)
+
+
 def _is_relevant(url: str) -> bool:
-    """Keep only links that point at an actual resume page."""
-    lowered = url.lower()
-    if "hh.ru" in lowered and "/resume/" in lowered:
+    """Keep only resume links, accepting every regional subdomain.
+
+    Regional boards live on subdomains (``irkutsk.hh.ru``, ``sochi.superjob.ru``,
+    ``krasnoyarsk.zarplata.ru`` ...), so matching is done on the parsed hostname
+    plus the resume path marker instead of a fragile full-string substring.
+    """
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    if _host_matches(host, "hh.ru") and "/resume/" in path:
         return True
-    if "avito.ru" in lowered and "/rezume" in lowered:
+    if _host_matches(host, "avito.ru") and "/rezume" in path:
         return True
-    if "rabota.ru" in lowered and "resume" in lowered:
+    if _host_matches(host, "superjob.ru"):
         return True
-    if "superjob.ru" in lowered and "resume" in lowered:
+    if _host_matches(host, "rabota.ru"):
+        return True
+    if _host_matches(host, "zarplata.ru"):
         return True
     return False
 
@@ -70,7 +97,7 @@ def _is_relevant(url: str) -> bool:
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
-    """Query HH / Avito / Rabota / SuperJob resumes through a search index."""
+    """Query HH / Avito / Rabota / SuperJob / Zarplata resumes via search index."""
     results: list[dict[str, Any]] = []
 
     if SERPER_API_KEY:
