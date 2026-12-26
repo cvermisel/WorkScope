@@ -1,0 +1,219 @@
+"""Search-index parser for Avito Work, Rabota.ru and SuperJob.
+
+These boards aggressively block cloud server IPs, so instead of scraping them
+directly we query a search index:
+  1. Serper.dev (``SERPER_API_KEY``) when configured;
+  2. the public DuckDuckGo HTML endpoint as a resilient fallback.
+
+Only real, direct resume links are returned.
+"""
+
+import logging
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+from bs4 import BeautifulSoup
+
+from config import SERPER_API_KEY
+from parsers import common
+
+logger = logging.getLogger(__name__)
+
+SERPER_URL = "https://google.serper.dev/search"
+DDG_HTML_URL = "https://html.duckduckgo.com/html/"
+
+# Boards covered by this parser (Avito / Rabota / SuperJob).
+SITE_QUERIES = (
+    ("site:avito.ru", "резюме"),
+    ("site:rabota.ru", "резюме"),
+    ("site:superjob.ru", "резюме"),
+)
+MAX_SITE_QUERIES = 3
+
+
+def _build_query(prefix: str, suffix: str, filters: dict[str, Any]) -> str:
+    keywords = " ".join(str(k) for k in (filters.get("keywords") or []))
+    city = str(filters.get("city") or "")
+    body = " ".join(p for p in (keywords, city) if p).strip()
+    return f"{prefix} {body} {suffix}".strip()
+
+
+def _is_relevant(url: str) -> bool:
+    """Keep only links that point at an actual resume page."""
+    lowered = url.lower()
+    if "avito.ru" in lowered and "/rezume" in lowered:
+        return True
+    if "rabota.ru" in lowered and "resume" in lowered:
+        return True
+    if "superjob.ru" in lowered and "resume" in lowered:
+        return True
+    return False
+
+
+async def search_resumes(
+    filters: dict[str, Any], limit: int = 25
+) -> list[dict[str, Any]]:
+    """Query Avito / Rabota / SuperJob resumes through a search index."""
+    results: list[dict[str, Any]] = []
+
+    if SERPER_API_KEY:
+        results.extend(await _serper_search(filters, limit))
+
+    if len(results) < limit:
+        results.extend(await _public_search(filters, limit - len(results)))
+
+    return results[:limit]
+
+
+async def _serper_search(
+    filters: dict[str, Any], limit: int
+) -> list[dict[str, Any]]:
+    """Query the Serper.dev Google index."""
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    session = common.new_session()
+    try:
+        for prefix, mismatch in SITE_QUERIES[:MAX_SITE_QUERIES]:
+            if len(results) >= limit:
+                break
+            query = _build_query(prefix, mismatch, filters)
+            try:
+                data = await common.fetch_json(
+                    session,
+                    SERPER_URL,
+                    method="POST",
+                    headers={
+                        "X-API-KEY": SERPER_API_KEY,
+                        "Content-Type": "application/json",
+                    },
+                    json_data={"q": query, "num": 20, "gl": "ru", "hl": "ru"},
+                )
+            except Exception as exc:  # noqa: BLE001 - fallback covers failures
+                logger.info("Serper query failed (%s): %s", query, exc)
+                continue
+
+            for item in (data or {}).get("organic", []):
+                url = item.get("link")
+                if not url or url in seen or not _is_relevant(url):
+                    continue
+                seen.add(url)
+                results.append(
+                    _build_candidate(
+                        url=url,
+                        title=item.get("title"),
+                        snippet=item.get("snippet"),
+                        filters=filters,
+                    )
+                )
+                if len(results) >= limit:
+                    break
+    finally:
+        await session.close()
+
+    logger.info("Serper parser collected %s resumes.", len(results))
+    return results
+
+
+async def _public_search(
+    filters: dict[str, Any], limit: int
+) -> list[dict[str, Any]]:
+    """Fall back to the public DuckDuckGo HTML endpoint."""
+    if limit <= 0:
+        return []
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    session = common.new_session()
+    try:
+        for prefix, suffix in SITE_QUERIES[:MAX_SITE_QUERIES]:
+            if len(results) >= limit:
+                break
+            query = _build_query(prefix, suffix, filters)
+            try:
+                html = await common.fetch_html(
+                    session,
+                    DDG_HTML_URL,
+                    params={"q": query},
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                )
+            except common.RateLimitedError as exc:
+                logger.info("DuckDuckGo rate limited: %s", exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                logger.info("DuckDuckGo query failed (%s): %s", query, exc)
+                continue
+
+            _collect_ddg(html, filters, results, seen, limit)
+    finally:
+        await session.close()
+
+    logger.info("Public search fallback collected %s resumes.", len(results))
+    return results
+
+
+def _collect_ddg(
+    html: str,
+    filters: dict[str, Any],
+    results: list[dict[str, Any]],
+    seen: set[str],
+    limit: int,
+) -> None:
+    soup = BeautifulSoup(html, "lxml")
+    for node in soup.select(".result, .web-result"):
+        anchor = node.select_one("a.result__a")
+        if anchor is None:
+            continue
+
+        url = _decode_ddg_url(anchor.get("href") or "")
+        if not url or url in seen or not _is_relevant(url):
+            continue
+        seen.add(url)
+
+        snippet_node = node.select_one(".result__snippet")
+        snippet = common.clean_text(snippet_node.get_text(" ")) if snippet_node else None
+        results.append(
+            _build_candidate(
+                url=url,
+                title=common.clean_text(anchor.get_text(" ")),
+                snippet=snippet,
+                filters=filters,
+            )
+        )
+        if len(results) >= limit:
+            break
+
+
+def _decode_ddg_url(href: str) -> Optional[str]:
+    if not href:
+        return None
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urlparse(href)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg")
+        if target:
+            return unquote(target[0])
+    return href
+
+
+def _build_candidate(
+    url: str,
+    title: Optional[str],
+    snippet: Optional[str],
+    filters: dict[str, Any],
+) -> dict[str, Any]:
+    name, role = common.split_name_and_title(title)
+    return {
+        "id": common.make_id(url),
+        "name": name or "Кандидат",
+        "title": role or common.clean_text(title) or "Резюме",
+        "city": filters.get("city"),
+        "salary": None,
+        "experience_years": None,
+        "skills": [],
+        "about": snippet,
+        "resume_url": url,
+        "source": common.source_badge(url),
+    }

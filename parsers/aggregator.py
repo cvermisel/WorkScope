@@ -12,22 +12,31 @@ from typing import Any, Awaitable, Callable
 
 import llm_service
 from config import MAX_RAW_RESUMES
-from parsers import avito_parser, hh_parser, rabota_parser, web_fallback
+from parsers import (
+    avito_parser,
+    hh_parser,
+    rabota_parser,
+    search_api_parser,
+    tg_jobs_parser,
+    web_fallback,
+)
 
 logger = logging.getLogger(__name__)
 
-# Strict per-source wall-clock cap (seconds).
-PER_SOURCE_TIMEOUT = 12
+# Strict per-source wall-clock cap. Generous enough to absorb one request retry.
+PER_SOURCE_TIMEOUT = 20
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
 
 ParserCallable = Callable[[dict[str, Any], int], Awaitable[list[dict[str, Any]]]]
 
-# Order matters only for logging; sources run concurrently.
+# Every source runs concurrently; order only affects logging.
 _SOURCES: list[tuple[str, ParserCallable]] = [
     ("hh", hh_parser.search_resumes),
     ("avito", avito_parser.search_resumes),
     ("rabota", rabota_parser.search_resumes),
+    ("search_api", search_api_parser.search_resumes),
+    ("telegram", tg_jobs_parser.search_resumes),
     ("web", web_fallback.search_resumes),
 ]
 

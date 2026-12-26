@@ -1,10 +1,13 @@
 """Shared helpers for the parsers package.
 
-Centralizes HTTP fetching, text normalization, id generation and source/badge
-mapping so every individual parser stays small and consistent.
+Centralizes HTTP fetching (with retries + strict timeouts), text normalization,
+id generation, source/badge mapping and search-phrase/keyword helpers so every
+individual parser stays small and consistent.
 """
 
+import asyncio
 import hashlib
+import json
 import logging
 import re
 from typing import Any, Optional
@@ -13,8 +16,10 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
-# Strict per-request timeout; the aggregator adds an even stricter per-source cap.
-DEFAULT_TIMEOUT = 12
+# Strict per-request timeout (seconds) and automatic retry policy.
+REQUEST_TIMEOUT = 10
+MAX_ATTEMPTS = 2
+BACKOFF_BASE = 0.6
 
 # Realistic desktop Chrome headers so job boards treat us as a normal browser.
 DESKTOP_HEADERS: dict[str, str] = {
@@ -38,15 +43,74 @@ DESKTOP_HEADERS: dict[str, str] = {
 
 
 class RateLimitedError(RuntimeError):
-    """Raised when a source answers 403/429, i.e. IP-based rate limiting."""
+    """Raised when a source prompts a hard block (403) or an exhausted 429."""
+
+
+class RetryableError(RuntimeError):
+    """Raised for transient failures (429/5xx) that may succeed on retry."""
 
 
 def new_session() -> aiohttp.ClientSession:
     """Create an aiohttp session pre-configured with browser headers."""
     return aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT),
+        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
         headers=DESKTOP_HEADERS,
     )
+
+
+def _merge_headers(headers: Optional[dict[str, str]]) -> dict[str, str]:
+    merged = dict(DESKTOP_HEADERS)
+    if headers:
+        merged.update(headers)
+    return merged
+
+
+async def _request(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    method: str = "GET",
+    params: Optional[dict[str, Any]] = None,
+    headers: Optional[dict[str, str]] = None,
+    json_data: Any = None,
+) -> tuple[aiohttp.ClientResponse, str]:
+    """Perform a request with retries and strict timeouts.
+
+    Retries transient failures (429/5xx and network errors) up to MAX_ATTEMPTS
+    with exponential backoff. Raises RateLimitedError on 403 / exhausted 429 and
+    RuntimeError on other 4xx responses.
+    """
+    merged = _merge_headers(headers)
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            async with session.request(
+                method, url, params=params, headers=merged, json=json_data
+            ) as resp:
+                if resp.status == 403:
+                    raise RateLimitedError(f"{url} -> HTTP 403")
+                if resp.status == 429:
+                    raise RetryableError(f"{url} -> HTTP 429")
+                if resp.status >= 500:
+                    raise RetryableError(f"{url} -> HTTP {resp.status}")
+                if resp.status >= 400:
+                    raise RuntimeError(f"{url} -> HTTP {resp.status}")
+                # Fully read the body inside the retry loop.
+                body = await resp.text()
+                return resp, body
+        except RateLimitedError:
+            raise
+        except (RetryableError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            last_exc = exc
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
+                continue
+            if isinstance(exc, RetryableError) and "429" in str(exc):
+                raise RateLimitedError(str(exc)) from exc
+            raise
+
+    raise last_exc or RuntimeError("Request failed without an exception.")
 
 
 async def fetch_html(
@@ -56,21 +120,28 @@ async def fetch_html(
     params: Optional[dict[str, Any]] = None,
     headers: Optional[dict[str, str]] = None,
 ) -> str:
-    """Fetch a page and return its HTML text.
+    """Fetch a page and return its HTML text (retrying transient failures)."""
+    _resp, body = await _request(session, url, params=params, headers=headers)
+    return body
 
-    Raises RateLimitedError on 403/429 so callers can distinguish a temporary
-    IP block from a genuine error, and RuntimeError on other 4xx/5xx responses.
-    """
-    merged = dict(DESKTOP_HEADERS)
-    if headers:
-        merged.update(headers)
 
-    async with session.get(url, params=params, headers=merged) as resp:
-        if resp.status in (403, 429):
-            raise RateLimitedError(f"{url} -> HTTP {resp.status}")
-        if resp.status >= 400:
-            raise RuntimeError(f"{url} -> HTTP {resp.status}")
-        return await resp.text()
+async def fetch_json(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    method: str = "GET",
+    params: Optional[dict[str, Any]] = None,
+    headers: Optional[dict[str, str]] = None,
+    json_data: Any = None,
+) -> Any:
+    """Fetch a JSON document (retrying transient failures)."""
+    _resp, body = await _request(
+        session, url, method=method, params=params, headers=headers, json_data=json_data
+    )
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"Invalid JSON from {url}: {exc}") from exc
 
 
 def make_id(url: str) -> str:
@@ -108,6 +179,8 @@ def split_name_and_title(text: Optional[str]) -> tuple[Optional[str], Optional[s
 def source_badge(url: str) -> str:
     """Return the Russian source badge for a resume URL."""
     lowered = url.lower()
+    if "t.me/" in lowered or "telegram" in lowered:
+        return "Telegram"
     if "hh.ru" in lowered:
         return "HH.ru"
     if "avito.ru" in lowered:
@@ -117,3 +190,42 @@ def source_badge(url: str) -> str:
     if "superjob.ru" in lowered:
         return "SuperJob"
     return "Веб"
+
+
+def search_phrases(filters: dict[str, Any], limit: int = 3) -> list[str]:
+    """Return 1..limit deduplicated search phrases for a set of filters.
+
+    Prefers LLM-generated synonyms (`keywords_list`), then falls back to the
+    raw keywords, then to must-have requirements.
+    """
+    phrases: list[str] = []
+    for phrase in filters.get("keywords_list") or []:
+        cleaned = clean_text(phrase)
+        if cleaned:
+            phrases.append(cleaned)
+
+    if not phrases:
+        joined = " ".join(str(k) for k in (filters.get("keywords") or [])).strip()
+        if joined:
+            phrases.append(joined)
+        else:
+            must = " ".join(str(m) for m in (filters.get("must_have") or [])).strip()
+            if must:
+                phrases.append(must)
+
+    # Deduplicate while preserving order.
+    unique: list[str] = []
+    for phrase in phrases:
+        if phrase not in unique:
+            unique.append(phrase)
+    return unique[:limit]
+
+
+def keyword_tokens(filters: dict[str, Any]) -> list[str]:
+    """Return lowercase keyword tokens (>= 3 chars) used to match free text."""
+    tokens: set[str] = set()
+    for phrase in filters.get("keywords_list") or []:
+        tokens.update(str(phrase).lower().split())
+    for keyword in filters.get("keywords") or []:
+        tokens.update(str(keyword).lower().split())
+    return [t for t in tokens if len(t) >= 3]
