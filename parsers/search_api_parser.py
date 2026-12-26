@@ -6,17 +6,17 @@ cloud server IPs, so instead of scraping them directly we query a search index:
      run concurrently so both complete in ~1.5s;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-The queries are deliberately plain Google searches with no ``inurl:`` / path
-operators: Serper rejects those with ``HTTP 400``, and Google treats regional
-subdomains (``*.hh.ru``, ``*.superjob.ru`` ...) as separate from the root
-domain, so a path-pinned ``site:`` query silently excluded most cities. Plain
-``site:<board> {role} {city} резюме`` queries match the root domain and its
-regional subdomains nationwide, and URL validation accepts any regional
-subdomain — so Moscow, SPb, Irkutsk, Krasnoyarsk, Sochi, Vladivostok and small
-towns alike return results. Only real, direct resume links are returned.
+The Serper request is kept in the clean, standard API format (``X-API-KEY`` +
+``Content-Type`` headers, a JSON body with only ``q``/``gl``/``hl``/``num``);
+any non-200 response body is logged verbatim so the exact reason for a 400/403
+is immediately visible in the production logs. The queries are plain Google
+searches with no ``inurl:`` operator (Serper rejects it with ``HTTP 400``).
+Only real, direct candidate resume links are returned — employer vacancy pages
+are filtered out.
 """
 
 import asyncio
+import json
 import logging
 import re
 from typing import Any, Optional
@@ -35,13 +35,20 @@ DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 # Two plain Google queries (no ``inurl:`` — Serper rejects it with HTTP 400),
 # run concurrently. The value is the ``num`` (max results) for that query.
 SERPER_QUERIES: list[tuple[str, int]] = [
-    ("site:hh.ru {role} {city} резюме", 15),
+    ("site:hh.ru {role} {city} зарплатные ожидания", 15),
     (
         "(site:avito.ru OR site:superjob.ru OR site:rabota.ru OR site:zarplata.ru) "
-        "{role} {city} резюме",
+        "{role} {city} опыт работы",
         15,
     ),
 ]
+
+# Candidate resume path markers — anything without one is not a resume page.
+_RESUME_PATH_MARKERS = ("/resume/", "/rezume/", "/cv/")
+# Employer vacancy path markers — always dropped so only candidates are shown.
+_VACANCY_PATH_MARKERS = ("/vacancy/", "/vakansii/", "/vacancies/")
+# Root domains whose regional subdomains host candidate resumes.
+_BOARD_ROOTS = ("hh.ru", "avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
 
 
 def _role_text(filters: dict[str, Any]) -> str:
@@ -70,26 +77,21 @@ def _host_matches(host: str, root: str) -> bool:
 
 
 def _is_relevant(url: str) -> bool:
-    """Keep only resume links, accepting every regional subdomain.
+    """Keep only candidate resume links, never employer vacancies.
 
-    Regional boards live on subdomains (``irkutsk.hh.ru``, ``sochi.superjob.ru``,
-    ``krasnoyarsk.zarplata.ru`` ...), so matching is done on the parsed hostname
-    plus the resume path marker instead of a fragile full-string substring.
+    A URL qualifies only when its host is one of the supported boards (or a
+    regional subdomain such as ``irkutsk.hh.ru``) AND its path is a resume page
+    (``/resume/``, ``/rezume/`` or ``/cv/``). Any vacancy path is rejected so the
+    business owner only ever sees candidates.
     """
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
     path = parsed.path.lower()
-    if _host_matches(host, "hh.ru") and "/resume/" in path:
-        return True
-    if _host_matches(host, "avito.ru") and "/rezume" in path:
-        return True
-    if _host_matches(host, "superjob.ru"):
-        return True
-    if _host_matches(host, "rabota.ru"):
-        return True
-    if _host_matches(host, "zarplata.ru"):
-        return True
-    return False
+    if not any(_host_matches(host, root) for root in _BOARD_ROOTS):
+        return False
+    if any(marker in path for marker in _VACANCY_PATH_MARKERS):
+        return False
+    return any(marker in path for marker in _RESUME_PATH_MARKERS)
 
 
 async def search_resumes(
@@ -110,17 +112,34 @@ async def search_resumes(
 async def _serper_query(
     session: common.aiohttp.ClientSession, query: str, num: int
 ) -> dict[str, Any]:
-    """Run a single Serper Google query and return its JSON payload."""
-    return await common.fetch_json(
-        session,
-        SERPER_URL,
-        method="POST",
-        headers={
-            "X-API-KEY": SERPER_API_KEY,
-            "Content-Type": "application/json",
-        },
-        json_data={"q": query, "num": num, "gl": "ru", "hl": "ru"},
-    )
+    """POST a single query to Serper and return its JSON payload.
+
+    The request uses the clean, standard Serper format: an ``X-API-KEY`` header
+    plus a strict JSON body containing only ``q``/``gl``/``hl``/``num`` (no extra
+    fields and no ``None`` values). Whenever the response is not HTTP 200 the
+    full body is logged verbatim, so the exact reason for a 400/403 is visible in
+    the Render logs instead of just the status code.
+    """
+    headers = {
+        "X-API-KEY": SERPER_API_KEY.strip(),
+        "Content-Type": "application/json",
+    }
+    payload = {"q": query, "gl": "ru", "hl": "ru", "num": num}
+    async with session.post(SERPER_URL, headers=headers, json=payload) as resp:
+        body = await resp.text()
+        if resp.status != 200:
+            logger.error(
+                "Serper query failed -> HTTP %s | query=%r | body=%s",
+                resp.status,
+                query,
+                body[:500],
+            )
+            raise RuntimeError(f"Serper HTTP {resp.status}")
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError) as exc:
+        logger.error("Serper returned invalid JSON: %s | body=%s", exc, body[:300])
+        raise RuntimeError(f"Serper invalid JSON: {exc}") from exc
 
 
 async def _serper_search(

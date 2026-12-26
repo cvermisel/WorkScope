@@ -50,9 +50,10 @@ for _admin in os.getenv("ADMIN_IDS", "").split(","):
 
 # --- Business rules ---
 DEFAULT_FREE_SEARCHES: int = 2
-SUBSCRIPTION_PRICE_RUB: int = 200
+SUBSCRIPTION_PRICE_RUB: int = 199
+# Generous anti-abuse cap for active Pro subscribers, reset daily at 00:00 UTC.
+DAILY_SEARCH_LIMIT: int = 45
 MIN_CANDIDATE_SCORE: int = 7
 PARTIAL_CANDIDATE_SCORE: int = 5
 MAX_CANDIDATES: int = 5
-MAX_PARTIAL_CANDIDATES: int = 3
 MAX_RAW_RESUMES: int = 25
