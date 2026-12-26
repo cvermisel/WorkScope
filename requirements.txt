@@ -3,3 +3,5 @@ aiohttp>=3.9
 asyncpg>=0.29
 python-dotenv>=1.0
 openai>=1.30
+beautifulsoup4>=4.12
+lxml>=5.0
