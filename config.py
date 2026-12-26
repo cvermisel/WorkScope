@@ -55,7 +55,7 @@ MIN_CANDIDATE_SCORE: int = 7
 PARTIAL_CANDIDATE_SCORE: int = 5
 MAX_CANDIDATES: int = 5
 MAX_PARTIAL_CANDIDATES: int = 3
-MAX_RAW_RESUMES: int = 25
+MAX_RAW_RESUMES: int = 20
 
 # --- Telegram public job channels (curated, overridable via env) ---
 _DEFAULT_TG_JOB_CHANNELS: list[str] = [

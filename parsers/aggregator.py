@@ -1,8 +1,8 @@
 """Aggregator.
 
 Runs every source parser concurrently, enforces a strict per-source timeout,
-deduplicates candidates by URL and finally hands up to 25 real candidate
-profiles to the LLM for scoring and ranking.
+deduplicates candidates by URL and finally hands every fetched candidate profile
+(up to MAX_RAW_RESUMES) to the LLM for semantic scoring and ranking.
 """
 
 import asyncio
@@ -56,7 +56,7 @@ class AggregationResult:
     Attributes:
         candidates: scored, ranked candidates ready for the UI (<= 5).
         raw_count: number of unique real resumes collected across sources.
-        relevant_count: number of resumes that passed the strict role filter.
+        relevant_count: number of resumes forwarded to the LLM for scoring.
         sources: source badges that returned at least one resume.
     """
 
@@ -120,35 +120,23 @@ async def collect_resumes(
 
 
 async def aggregate_resumes(filters: dict[str, Any]) -> AggregationResult:
-    """Collect resumes, drop unrelated professions, then score/rank the rest.
+    """Collect resumes and hand them all to the LLM for semantic scoring.
 
-    Returns an AggregationResult so callers can distinguish "no real resumes
-    found" (raw_count == 0) from "found but none relevant" (relevant_count == 0)
-    and "found but none matched" (empty candidates).
+    No resume is dropped before scoring: every fetched profile (up to
+    MAX_RAW_PROFILES) goes to ``score_resumes`` so the AI judges relevance
+    semantically rather than via a brittle substring match. Returns an
+    AggregationResult so callers can distinguish "no real resumes found"
+    (raw_count == 0) from "found but none matched" (empty candidates).
     """
     raw_resumes, sources = await collect_resumes(filters)
     if not raw_resumes:
         return AggregationResult(candidates=[], raw_count=0, sources=[])
 
-    # Strict role relevance: discard candidates whose title/summary has zero
-    # overlap with the target role before spending any LLM call on them.
-    relevant = llm_service.filter_relevant(filters, raw_resumes)
-    if not relevant:
-        logger.info(
-            "No role-relevant candidates among %s resumes; skipping scoring.",
-            len(raw_resumes),
-        )
-        return AggregationResult(
-            candidates=[],
-            raw_count=len(raw_resumes),
-            relevant_count=0,
-            sources=sources,
-        )
-
-    candidates = await llm_service.score_resumes(filters, relevant)
+    profiles = raw_resumes[:MAX_RAW_PROFILES]
+    candidates = await llm_service.score_resumes(filters, profiles)
     return AggregationResult(
         candidates=candidates,
         raw_count=len(raw_resumes),
-        relevant_count=len(relevant),
+        relevant_count=len(profiles),
         sources=sources,
     )
