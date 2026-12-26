@@ -125,6 +125,29 @@ def _safe_json(content: Optional[str]) -> dict[str, Any]:
     return data
 
 
+def _extract_content(response: Any) -> str:
+    """Extract the assistant message content from a chat API response.
+
+    Some OpenAI-compatible endpoints (e.g. GitHub Models'
+    ``https://models.github.ai/inference``) return HTTP 200 but hand back a raw
+    JSON string instead of a parsed ``ChatCompletion`` object. Accept both
+    shapes so callers always receive a plain string (never a crash).
+    """
+    if isinstance(response, str):
+        try:
+            data = json.loads(response)
+            return data["choices"][0]["message"]["content"] or ""
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+            logger.error("Could not parse raw string LLM response: %s", exc)
+            return ""
+
+    try:
+        return response.choices[0].message.content or ""
+    except (AttributeError, IndexError, TypeError) as exc:
+        logger.error("Unexpected LLM response shape: %s", exc)
+        return ""
+
+
 async def _chat_json(system_prompt: str, user_content: str, temperature: float) -> str:
     """Call the chat API in JSON mode, transparently retrying without it.
 
@@ -144,7 +167,7 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
             temperature=temperature,
             messages=messages,
         )
-        return response.choices[0].message.content or ""
+        return _extract_content(response)
     except Exception as exc:  # noqa: BLE001 - provider may not support JSON mode
         logger.warning(
             "JSON-mode request failed (%s); retrying without response_format.", exc
@@ -154,7 +177,7 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
             temperature=temperature,
             messages=messages,
         )
-        return response.choices[0].message.content or ""
+        return _extract_content(response)
 
 
 def _role_tokens(filters: dict[str, Any]) -> list[str]:
