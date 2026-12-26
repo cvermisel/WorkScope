@@ -23,8 +23,16 @@ from parsers import (
 
 logger = logging.getLogger(__name__)
 
-# Strict per-source wall-clock cap. Generous enough to absorb one request retry.
+# Default per-source wall-clock cap. Generous enough to absorb one request retry.
 PER_SOURCE_TIMEOUT = 20
+# Sources whose work is only a fast fallback: fail quickly so the user is not
+# left waiting on slow search engines. Everything runs concurrently, so the
+# slowest source dominates the total wait — capping these two at 6s keeps the
+# whole search around 4-6 seconds instead of ~22s.
+SOURCE_TIMEOUTS: dict[str, int] = {
+    "search_api": 6,
+    "web": 6,
+}
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
 
@@ -62,12 +70,11 @@ async def _guarded(
     name: str, parser: ParserCallable, filters: dict[str, Any], limit: int
 ) -> list[dict[str, Any]]:
     """Run one parser with a strict timeout, never raising."""
+    timeout = SOURCE_TIMEOUTS.get(name, PER_SOURCE_TIMEOUT)
     try:
-        return await asyncio.wait_for(
-            parser(filters, limit), timeout=PER_SOURCE_TIMEOUT
-        )
+        return await asyncio.wait_for(parser(filters, limit), timeout=timeout)
     except asyncio.TimeoutError:
-        logger.warning("Source '%s' timed out after %ss.", name, PER_SOURCE_TIMEOUT)
+        logger.warning("Source '%s' timed out after %ss.", name, timeout)
         return []
     except Exception as exc:  # noqa: BLE001 - a single source must not break the run
         logger.warning("Source '%s' failed: %s", name, exc)
