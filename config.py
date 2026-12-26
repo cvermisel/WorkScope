@@ -20,7 +20,12 @@ DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
 
 # --- LLM (OpenAI-compatible) ---
 LLM_API_KEY: str = os.getenv("LLM_API_KEY", "").strip()
-LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip()
+# Trailing slashes are stripped so the client never builds "//chat/completions".
+# Works with OpenAI, GitHub Models (https://models.github.ai/inference,
+# model "openai/gpt-4o-mini") and Azure (https://models.inference.ai.azure.com).
+LLM_BASE_URL: str = (
+    os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+)
 LLM_MODEL: str = os.getenv("LLM_MODEL", "gpt-4o-mini").strip()
 
 # --- hh.ru ---
