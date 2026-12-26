@@ -17,27 +17,16 @@ from bs4 import BeautifulSoup
 
 import llm_service
 from config import MAX_RAW_RESUMES
-from parsers import (
-    avito_parser,
-    common,
-    hh_parser,
-    rabota_parser,
-    search_api_parser,
-    tg_jobs_parser,
-    web_fallback,
-)
+from parsers import common, hh_parser, search_api_parser
 
 logger = logging.getLogger(__name__)
 
 # Default per-source wall-clock cap. Generous enough to absorb one request retry.
 PER_SOURCE_TIMEOUT = 20
-# Sources whose work is only a fast fallback: fail quickly so the user is not
-# left waiting on slow search engines. Everything runs concurrently, so the
-# slowest source dominates the total wait — capping these two at 6s keeps the
-# whole search around 4-6 seconds instead of ~22s.
+# The Serper parser fans its two queries out concurrently, so 15s is plenty for
+# both to finish (typically ~1.5s with HTTP 200) without ever timing out.
 SOURCE_TIMEOUTS: dict[str, int] = {
-    "search_api": 6,
-    "web": 6,
+    "search_api": 15,
 }
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
@@ -57,11 +46,7 @@ ParserCallable = Callable[[dict[str, Any], int], Awaitable[list[dict[str, Any]]]
 # Every source runs concurrently; order only affects logging.
 _SOURCES: list[tuple[str, ParserCallable]] = [
     ("hh", hh_parser.search_resumes),
-    ("avito", avito_parser.search_resumes),
-    ("rabota", rabota_parser.search_resumes),
     ("search_api", search_api_parser.search_resumes),
-    ("telegram", tg_jobs_parser.search_resumes),
-    ("web", web_fallback.search_resumes),
 ]
 
 
