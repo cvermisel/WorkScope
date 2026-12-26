@@ -1,19 +1,25 @@
 """Aggregator.
 
 Runs every source parser concurrently, enforces a strict per-source timeout,
-deduplicates candidates by URL and finally hands every fetched candidate profile
-(up to MAX_RAW_RESUMES) to the LLM for semantic scoring and ranking.
+deduplicates candidates by URL, enriches the top profiles with their full page
+text and finally hands every fetched candidate profile (up to MAX_RAW_RESUMES)
+to the LLM for semantic scoring and ranking.
 """
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
+
+import aiohttp
+from bs4 import BeautifulSoup
 
 import llm_service
 from config import MAX_RAW_RESUMES
 from parsers import (
     avito_parser,
+    common,
     hh_parser,
     rabota_parser,
     search_api_parser,
@@ -35,6 +41,16 @@ SOURCE_TIMEOUTS: dict[str, int] = {
 }
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
+
+# --- Full-profile enrichment ---------------------------------------------------
+# Fetch the real page for the top N candidates concurrently so the LLM scores a
+# full profile (experience, tenure, skills, salary, city) instead of a one-line
+# snippet from the search index.
+ENRICH_TOP_N = 10
+ENRICH_TIMEOUT = 5
+MAX_PROFILE_CHARS = 1500
+# Boilerplate tags dropped before extracting readable resume text.
+_STRIP_TAGS = ("script", "style", "noscript", "svg", "header", "footer", "nav")
 
 ParserCallable = Callable[[dict[str, Any], int], Awaitable[list[dict[str, Any]]]]
 
@@ -64,6 +80,59 @@ class AggregationResult:
     raw_count: int = 0
     relevant_count: int = 0
     sources: list[str] = field(default_factory=list)
+
+
+def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
+    """Extract clean, readable text from a resume page (bounded length)."""
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(_STRIP_TAGS):
+        tag.decompose()
+    text = re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+    return text[:limit]
+
+
+async def _fetch_profile_text(
+    session: aiohttp.ClientSession, url: str
+) -> Optional[str]:
+    """Fetch one resume page and return its clean text (5s cap, browser UA)."""
+    try:
+        async with session.get(
+            url, timeout=aiohttp.ClientTimeout(total=ENRICH_TIMEOUT)
+        ) as resp:
+            if resp.status != 200:
+                return None
+            html = await resp.text(errors="ignore")
+    except Exception as exc:  # noqa: BLE001 - enrichment is best-effort
+        logger.debug("Profile fetch failed for %s: %s", url, exc)
+        return None
+    return extract_profile_text(html) or None
+
+
+async def enrich_profiles(profiles: list[dict[str, Any]]) -> None:
+    """Replace short snippets with full page text for the top ENRICH_TOP_N profiles.
+
+    Enrichment is best-effort: any failure leaves the original snippet untouched
+    so the search still returns candidates.
+    """
+    targets = [p for p in profiles[:ENRICH_TOP_N] if p.get("resume_url")]
+    if not targets:
+        return
+
+    session = common.new_session()
+    try:
+        texts = await asyncio.gather(
+            *(_fetch_profile_text(session, str(p["resume_url"])) for p in targets),
+            return_exceptions=True,
+        )
+    finally:
+        await session.close()
+
+    enriched = 0
+    for profile, text in zip(targets, texts):
+        if isinstance(text, str) and text:
+            profile["about"] = text
+            enriched += 1
+    logger.info("Enriched %s/%s top profiles with full text.", enriched, len(targets))
 
 
 async def _guarded(
@@ -133,6 +202,10 @@ async def aggregate_resumes(filters: dict[str, Any]) -> AggregationResult:
         return AggregationResult(candidates=[], raw_count=0, sources=[])
 
     profiles = raw_resumes[:MAX_RAW_PROFILES]
+    try:
+        await enrich_profiles(profiles)
+    except Exception as exc:  # noqa: BLE001 - enrichment must never break a search
+        logger.warning("Profile enrichment failed: %s", exc)
     candidates = await llm_service.score_resumes(filters, profiles)
     return AggregationResult(
         candidates=candidates,

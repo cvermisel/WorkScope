@@ -2,15 +2,18 @@
 
 Boards such as Avito, Rabota.ru and SuperJob aggressively block cloud server
 IPs, so instead of scraping them directly we query a search index with a small
-number of combined queries (fewer Serper credits, one request per board group):
+number of focused queries (fewer Serper credits, one request per board group):
   1. Serper.dev (``SERPER_API_KEY``) when configured;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-Query 1 covers hh.ru and Avito, query 2 covers Rabota.ru and SuperJob. Only
+The queries deliberately do NOT require the Cyrillic word "резюме": on HH and
+Avito the resume marker lives in the URL slug (``/resume/``, ``/rezume/``) and
+NOT in the page text, so requiring it filtered out most genuine profiles. Only
 real, direct resume links are returned.
 """
 
 import logging
+import re
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -24,11 +27,13 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Two combined queries, each covering several boards at once to save Serper
-# credits. The value is the ``num`` (max results) requested for that query.
+# Focused queries, each covering one board group at once to save Serper credits.
+# The value is the ``num`` (max results) requested for that query. Note the
+# absence of the Cyrillic "резюме" — the resume marker is in the URL slug.
 SERPER_QUERIES: list[tuple[str, int]] = [
-    ("(site:hh.ru/resume OR site:avito.ru) резюме", 15),
-    ("(site:rabota.ru OR site:superjob.ru) резюме", 10),
+    ("site:hh.ru/resume {role} {city}", 15),
+    ("site:avito.ru {city} rezume {role}", 10),
+    ("(site:rabota.ru/resume OR site:superjob.ru/resume) {role} {city}", 10),
 ]
 
 
@@ -40,12 +45,12 @@ def _role_text(filters: dict[str, Any]) -> str:
     return keywords.strip()
 
 
-def _build_query(prefix: str, filters: dict[str, Any]) -> str:
-    """Compose ``<prefix> <role> <city>`` (the prefix already holds 'резюме')."""
-    body = " ".join(
-        p for p in (_role_text(filters), str(filters.get("city") or "")) if p
+def _build_query(template: str, filters: dict[str, Any]) -> str:
+    """Fill a query template with the role and city, collapsing blank slots."""
+    query = template.format(
+        role=_role_text(filters), city=str(filters.get("city") or "").strip()
     )
-    return f"{prefix} {body}".strip()
+    return re.sub(r"\s+", " ", query).strip()
 
 
 def _is_relevant(url: str) -> bool:
@@ -65,7 +70,7 @@ def _is_relevant(url: str) -> bool:
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
-    """Query Avito / Rabota / SuperJob resumes through a search index."""
+    """Query HH / Avito / Rabota / SuperJob resumes through a search index."""
     results: list[dict[str, Any]] = []
 
     if SERPER_API_KEY:
@@ -86,10 +91,10 @@ async def _serper_search(
 
     session = common.new_session()
     try:
-        for prefix, num in SERPER_QUERIES:
+        for template, num in SERPER_QUERIES:
             if len(results) >= limit:
                 break
-            query = _build_query(prefix, filters)
+            query = _build_query(template, filters)
             try:
                 data = await common.fetch_json(
                     session,
@@ -139,10 +144,10 @@ async def _public_search(
 
     session = common.new_session()
     try:
-        for prefix, _num in SERPER_QUERIES:
+        for template, _num in SERPER_QUERIES:
             if len(results) >= limit:
                 break
-            query = _build_query(prefix, filters)
+            query = _build_query(template, filters)
             try:
                 html = await common.fetch_html(
                     session,
