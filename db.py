@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import asyncpg
 
-from config import DATABASE_URL, DEFAULT_FREE_SEARCHES
+from config import DAILY_SEARCH_LIMIT, DATABASE_URL, DEFAULT_FREE_SEARCHES
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,19 @@ async def init_db() -> None:
                 free_searches_left INT DEFAULT 2,
                 sub_until TIMESTAMP NULL,
                 referrals_count INT DEFAULT 0,
+                daily_searches_used INT DEFAULT 0,
+                daily_reset_date TEXT DEFAULT (NOW() AT TIME ZONE 'UTC')::date::text,
                 created_at TIMESTAMP DEFAULT NOW()
             );
+            """
+        )
+        # Safe migration for databases created before the Pro daily cap existed.
+        await conn.execute(
+            """
+            ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS daily_searches_used INT DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS daily_reset_date TEXT
+                    DEFAULT (NOW() AT TIME ZONE 'UTC')::date::text;
             """
         )
         await conn.execute(
@@ -153,6 +164,56 @@ async def deduct_free_search(user_id: int) -> None:
             """,
             user_id,
         )
+
+
+def _utc_today() -> str:
+    """Return the current UTC date as an ISO ``YYYY-MM-DD`` string."""
+    return datetime.utcnow().strftime("%Y-%m-%d")
+
+
+async def get_daily_used(user_id: int) -> int:
+    """Return the number of Pro searches used today (0 if the day rolled over)."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT daily_searches_used, daily_reset_date FROM users WHERE user_id = $1;",
+            user_id,
+        )
+    if row is None or row["daily_reset_date"] != _utc_today():
+        return 0
+    return int(row["daily_searches_used"] or 0)
+
+
+async def consume_daily_search(user_id: int) -> bool:
+    """Count one Pro search against the daily cap, resetting at 00:00 UTC.
+
+    Atomically resets the counter when the stored date is stale, then allows the
+    search only while the user is below ``DAILY_SEARCH_LIMIT``. Returns True when
+    the search was allowed and counted, False when the daily cap is reached.
+    """
+    today = _utc_today()
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET daily_searches_used =
+                    CASE WHEN daily_reset_date IS DISTINCT FROM $2
+                         THEN 1 ELSE daily_searches_used + 1 END,
+                daily_reset_date = $2
+            WHERE user_id = $1
+              AND (daily_reset_date IS DISTINCT FROM $2
+                   OR daily_searches_used < $3)
+            RETURNING daily_searches_used;
+            """,
+            user_id,
+            today,
+            DAILY_SEARCH_LIMIT,
+        )
+    if row is not None:
+        return True
+    logger.info("Daily Pro search limit reached for user %s.", user_id)
+    return False
 
 
 async def log_search(

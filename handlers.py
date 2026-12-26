@@ -22,7 +22,7 @@ from aiogram.types import (
 )
 
 import db
-from config import ADMIN_IDS, MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
+from config import ADMIN_IDS, DAILY_SEARCH_LIMIT, MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
 from parsers import aggregator
 from parsers.common import source_badge
 
@@ -98,7 +98,7 @@ def subscription_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="💳 Оплатить 200 ₽ (Скоро)",
+                    text=f"💳 Оплатить {SUBSCRIPTION_PRICE_RUB} ₽/мес (Скоро)",
                     callback_data="payment_placeholder",
                 )
             ],
@@ -159,12 +159,16 @@ def requirements_keyboard() -> InlineKeyboardMarkup:
 # --- Screens -------------------------------------------------------------------
 
 
-def welcome_text(free_searches_left: int) -> str:
+def welcome_text(free_searches_left: int, unlimited: bool = False) -> str:
+    if unlimited:
+        status = "♾ <b>Безлимит</b> (администратор)"
+    else:
+        status = f"🎁 Доступно бесплатных поисков: <b>{free_searches_left}</b>"
     return (
         "🔭 <b>WorkScope</b> — прицельный поиск сильных кадров для вашего бизнеса.\n\n"
         "Мы автоматически сканируем площадки, отсеиваем 95% неподходящих анкет "
         "и приносим только лучших кандидатов за 1 минуту.\n\n"
-        f"🎁 Доступно бесплатных поисков: <b>{free_searches_left}</b>"
+        f"{status}"
     )
 
 
@@ -194,7 +198,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
             user = await db.get_user(user_id) or user
 
     await message.answer(
-        welcome_text(user["free_searches_left"]),
+        welcome_text(user["free_searches_left"], unlimited=user_id in ADMIN_IDS),
         reply_markup=main_menu_keyboard(),
     )
 
@@ -206,7 +210,7 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
     user = await db.get_user(callback.from_user.id)
     free_left = user["free_searches_left"] if user else 0
     await callback.message.answer(
-        welcome_text(free_left),
+        welcome_text(free_left, unlimited=callback.from_user.id in ADMIN_IDS),
         reply_markup=main_menu_keyboard(),
     )
     await callback.answer()
@@ -278,6 +282,21 @@ async def cb_search_start(callback: CallbackQuery, state: FSMContext) -> None:
             f"Оформите подписку за {SUBSCRIPTION_PRICE_RUB} ₽/мес, чтобы получить "
             "неограниченные поиски и ежедневный авто-радар новых сильных кандидатов.",
             reply_markup=paywall_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    # Active Pro subscribers get a generous daily allowance, reset at 00:00 UTC.
+    if (
+        not is_admin
+        and has_sub
+        and await db.get_daily_used(callback.from_user.id) >= DAILY_SEARCH_LIMIT
+    ):
+        await callback.message.answer(
+            f"🚫 Достигнут дневной лимит — <b>{DAILY_SEARCH_LIMIT} поисков в день</b>.\n\n"
+            "Лимит автоматически обновится в 00:00 UTC. Спасибо, что пользуетесь "
+            "WorkScope!",
+            reply_markup=main_menu_keyboard(),
         )
         await callback.answer()
         return
@@ -490,12 +509,15 @@ async def _run_search(
         )
         return
 
-    # Deliver value first, then charge. Admins (ADMIN_IDS) and active
-    # subscribers always search for free.
+    # Deliver value first, then charge. Admins (ADMIN_IDS) always search for
+    # free; active subscribers consume their generous daily allowance.
     user = await db.get_user(user_id)
     is_admin = user_id in ADMIN_IDS
-    if not is_admin and not db.has_active_subscription(user):
-        await db.deduct_free_search(user_id)
+    if not is_admin:
+        if db.has_active_subscription(user):
+            await db.consume_daily_search(user_id)
+        else:
+            await db.deduct_free_search(user_id)
     await db.log_search(user_id, filters.get("raw_text", ""), filters)
 
     shown = result.candidates[:MAX_CANDIDATES]

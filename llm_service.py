@@ -1,8 +1,8 @@
 """LLM service.
 
 Wraps an OpenAI-compatible chat completion API (AsyncOpenAI) to score and rank
-raw resumes, keeping strong candidates and, when nothing clears the bar,
-returning the closest partial matches instead of nothing.
+raw resumes, keeping only genuinely relevant candidates (exact matches and
+same-industry universal workers) and dropping everything unrelated.
 
 All requests use JSON mode and defensive parsing (incl. markdown code-fence
 stripping) so a malformed model response can never crash the bot.
@@ -20,7 +20,6 @@ from config import (
     LLM_BASE_URL,
     LLM_MODEL,
     MAX_CANDIDATES,
-    MAX_PARTIAL_CANDIDATES,
     MIN_CANDIDATE_SCORE,
     PARTIAL_CANDIDATE_SCORE,
 )
@@ -48,19 +47,19 @@ _SCORE_SYSTEM_PROMPT = (
     "based on the enriched profile — solid relevant experience, stable tenure (no endless short "
     "stints) and a salary that fits the budget push the score to the top of that range. "
     "RELEVANCE RULE: judge relevance semantically, not by substring. Direct synonyms of the exact "
-    "role score 7-10. Closely related roles that a business could still hire and train score 5-6 "
-    "and MUST include the exact note \"Смежный опыт\" in one of their pros (for \"бариста\": "
-    "\"бармен\", \"сотрудник кофейни\", \"продавец-кассир в кофейню\"; for \"слесарь\": "
-    "\"монтажник\", \"механик\"). Give clearly unrelated professions (e.g. driver, accountant, "
-    "call-centre operator) a score of 1 so they are excluded. "
+    "role score 7-10. Genuine universal workers from the SAME industry a business could still hire "
+    "and train score 5-6 and MUST include the exact note \"Универсальный профиль в смежной сфере\" "
+    "in one of their pros (for \"бариста\": \"бармен\", \"официант\", \"продавец-кассир\", "
+    "\"пекарь\", \"сотрудник кофейни/общепита\"; for \"слесарь\": \"монтажник\", \"механик\"). "
+    "Professions from UNRELATED industries (e.g. driver, accountant, call-centre operator, "
+    "автомеханик or кладовщик for a barista role) MUST get a score of 1 and are NEVER shown. "
     "GRADE RULE: for line/operational staff (e.g. \"бариста\", \"продавец-кассир\", \"слесарь\", "
     "\"курьер\") strictly exclude overqualified management and executive profiles such as "
     "\"директор ресторана\", \"управляющий\" or \"руководитель отдела\" — give them a score of 1, "
     "even if their experience looks impressive. "
-    "NEVER return an empty list when relevant or related candidates exist — prefer showing related "
-    "profiles over nothing. "
-    f"Return the best 3 to {MAX_CANDIDATES} candidates (at least 3 when that many are available), "
-    "ordered from best to worst. "
+    "Only ever output candidates with a score of 5 or higher; never pad the list with unrelated "
+    "profiles. If no candidate is genuinely relevant, return an empty \"candidates\" list. "
+    f"Return up to {MAX_CANDIDATES} candidates, ordered from best to worst. "
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
@@ -84,10 +83,6 @@ _JSON_FORMAT_INSTRUCTION = (
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
 MAX_SCORED_RESUMES = 25
-
-# Minimum number of candidates shown whenever real resumes were found, so the
-# business owner never receives an empty result for a non-empty search.
-MIN_OUTPUT_CANDIDATES = 3
 
 # --- Grade protection ----------------------------------------------------------
 # Line/operational roles where hiring managers do not want overqualified staff.
@@ -277,53 +272,6 @@ def _build_card(
     }
 
 
-def _factual_pros(resume: dict[str, Any]) -> list[str]:
-    """Build concrete pros from the resume's own facts (no invention)."""
-    pros: list[str] = []
-    title = str(resume.get("title") or "").strip()
-    if title:
-        pros.append(f"Должность: {title}")
-    years = resume.get("experience_years")
-    if years:
-        pros.append(f"Опыт работы: {years}")
-    salary = resume.get("salary")
-    if salary:
-        pros.append(f"Ожидания по зарплате: {salary}")
-    city = str(resume.get("city") or "").strip()
-    if city:
-        pros.append(f"Город: {city}")
-    return pros
-
-
-def _raw_card(resume: dict[str, Any], risk: str) -> dict[str, Any]:
-    """Build a candidate card straight from a raw resume (no LLM involvement)."""
-    return {
-        "id": resume.get("id"),
-        "name": resume.get("name") or "Кандидат",
-        "age": resume.get("age"),
-        "score": PARTIAL_CANDIDATE_SCORE,
-        "experience": (resume.get("about") or resume.get("title") or "").strip(),
-        "pros": _factual_pros(resume),
-        "risks": [risk],
-        "question": "",
-        "resume_url": resume.get("resume_url"),
-        "source": resume.get("source"),
-        "partial": True,
-    }
-
-
-def _fallback_candidates(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Guarantee a non-empty result when the LLM is unavailable or unhelpful.
-
-    Returns the first few raw resumes as partial matches so the user always sees
-    real candidates with working links.
-    """
-    return [
-        _raw_card(resume, "Оценено без участия ИИ — проверьте резюме вручную.")
-        for resume in raw_resumes[:MAX_PARTIAL_CANDIDATES]
-    ]
-
-
 async def score_resumes(
     filters: dict[str, Any],
     raw_resumes: list[dict[str, Any]],
@@ -332,20 +280,17 @@ async def score_resumes(
 
     All fetched resumes (up to MAX_SCORED_RESUMES) are passed straight to the LLM
     so it can judge semantic relevance itself (e.g. "сотрудник кофейни" or
-    "бармен" for "Бариста") instead of a brittle substring pre-filter. Candidates
-    the model scores below PARTIAL_CANDIDATE_SCORE are dropped (notably the
-    score-1 unrelated professions). When the requested role is line/operational
-    staff, grade protection additionally drops overqualified manager/executive
-    profiles even if the model scored them highly. The best up to MAX_CANDIDATES
-    are returned with honest scores, factual pros/risks and one interview
-    question; scores below MIN_CANDIDATE_SCORE are flagged as partial matches.
-
-    A non-empty result is guaranteed whenever ``raw_resumes`` is non-empty: if
-    fewer than MIN_OUTPUT_CANDIDATES clear the bar, the best remaining scored
-    profiles are promoted to the 5/10 partial floor and, as a last resort, raw
-    resumes are shown, so the business owner never gets an empty list for a
-    non-empty search. Grade protection stays a hard filter, so an overqualified
-    executive is never used to hit the minimum. Every card keeps its real URL.
+    "бармен" for "Бариста") instead of a brittle substring pre-filter. Only
+    genuinely relevant candidates are kept: exact matches (7-10) and same-industry
+    universal workers (5-6); everything the model scores below
+    PARTIAL_CANDIDATE_SCORE — notably the score-1 unrelated professions — is
+    dropped, and no raw fallback ever forces unrelated profiles into the output.
+    When the requested role is line/operational staff, grade protection
+    additionally drops overqualified manager/executive profiles even if the model
+    scored them highly. The best up to MAX_CANDIDATES are returned with honest
+    scores, factual pros/risks and one interview question; scores below
+    MIN_CANDIDATE_SCORE are flagged as partial matches. Every card keeps its real
+    URL.
     """
     if not raw_resumes:
         return []
@@ -360,19 +305,15 @@ async def score_resumes(
         parsed = _safe_json(content)
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         logger.error("score_resumes failed: %s", exc)
-        return _fallback_candidates(resumes)
+        return []
 
     candidates = parsed.get("candidates")
     if not isinstance(candidates, list):
-        logger.warning("score_resumes returned no candidate list; using fallback.")
-        return _fallback_candidates(resumes)
+        logger.warning("score_resumes returned no candidate list.")
+        return []
 
     grade_protect = _is_operational_role(filters)
     accepted: list[dict[str, Any]] = []
-    used_ids: set[str] = set()
-    # Scored candidates that fell below the bar, kept so we can still guarantee a
-    # non-empty result when nothing clears it.
-    deferred: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for item in candidates:
         if not isinstance(item, dict):
             continue
@@ -397,45 +338,12 @@ async def score_resumes(
             score = 0
 
         # Below the partial threshold (incl. the score-1 unrelated professions)
-        # the candidate is set aside rather than shown, but may still be used to
-        # top up the guaranteed 3-5 result below.
+        # the candidate is dropped rather than shown to the business owner.
         if score < PARTIAL_CANDIDATE_SCORE:
-            deferred.append((score, resume, item))
             continue
-        used_ids.add(str(resume.get("id")))
         accepted.append(
             _build_card(resume, item, score, partial=score < MIN_CANDIDATE_SCORE)
         )
 
     accepted.sort(key=lambda c: c["score"], reverse=True)
-
-    # Guarantee the top 3-5 output whenever raw resumes exist: if too few clear
-    # the bar, fill up with the best remaining scored profiles (honest score
-    # raised to the 5/10 partial floor) and, as a last resort, raw resumes.
-    if len(accepted) < MIN_OUTPUT_CANDIDATES:
-        deferred.sort(key=lambda entry: entry[0], reverse=True)
-        for _score, resume, item in deferred:
-            if len(accepted) >= MIN_OUTPUT_CANDIDATES:
-                break
-            resume_id = str(resume.get("id"))
-            if resume_id in used_ids:
-                continue
-            used_ids.add(resume_id)
-            accepted.append(
-                _build_card(resume, item, PARTIAL_CANDIDATE_SCORE, partial=True)
-            )
-        for resume in resumes:
-            if len(accepted) >= MIN_OUTPUT_CANDIDATES:
-                break
-            resume_id = str(resume.get("id"))
-            if resume_id in used_ids:
-                continue
-            # Grade protection remains a hard filter even for the top-up.
-            if grade_protect and is_overqualified(resume):
-                continue
-            used_ids.add(resume_id)
-            accepted.append(
-                _raw_card(resume, "Оценено без участия ИИ — проверьте резюме вручную.")
-            )
-
     return accepted[:MAX_CANDIDATES]
