@@ -46,7 +46,13 @@ def _api_headers() -> dict[str, str]:
 async def _resolve_area(
     session: common.aiohttp.ClientSession, city: Optional[str]
 ) -> Optional[int]:
-    """Resolve a Russian city name to an hh.ru area ID, dynamically if needed."""
+    """Resolve a Russian city name to an hh.ru area ID.
+
+    The dynamic ``api.hh.ru/suggests/areas`` lookup is always used first so ANY
+    Russian city or town (Krasnoyarsk, Sochi, Irkutsk, Kazan, small towns ...)
+    resolves out of the box; the static dictionary is only an offline fallback
+    when the lookup is unavailable. Results (including misses) are cached.
+    """
     if not city:
         return None
 
@@ -54,9 +60,9 @@ async def _resolve_area(
     if key in _area_cache:
         return _area_cache[key]
 
-    area = cities.city_area(city)
+    area = await _lookup_area(session, city)
     if area is None:
-        area = await _lookup_area(session, city)
+        area = cities.city_area(city)
 
     _area_cache[key] = area
     return area

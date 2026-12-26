@@ -189,6 +189,8 @@ def source_badge(url: str) -> str:
         return "Работа.ру"
     if "superjob.ru" in lowered:
         return "SuperJob"
+    if "zarplata.ru" in lowered:
+        return "Зарплата.ру"
     return "Веб"
 
 
