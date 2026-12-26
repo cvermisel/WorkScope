@@ -40,12 +40,19 @@ _SCORE_SYSTEM_PROMPT = (
     "salary fit. Never invent facts, and never praise or penalise unstated soft skills (do NOT "
     "claim that someone is \"неконфликтный\" or \"быстро обучаемый\", and do NOT mark them down for "
     "lacking such traits). If a fact is not in the resume, do not mention it. "
-    "RELEVANCE RULE: judge relevance semantically, not by substring. Exact matches for the target "
-    "role (e.g. \"бариста\") and their direct synonyms score 7-10. Closely related roles that a "
-    "business could still hire and train score 5-6 and MUST include the exact note \"Смежный опыт\" "
-    "in one of their pros (for \"бариста\": \"бармен\", \"сотрудник кофейни\", \"продавец-кассир в "
-    "кофейню\"; for \"слесарь\": \"монтажник\", \"механик\"). Give clearly unrelated professions "
-    "(e.g. driver, accountant, call-centre operator) a score of 1 so they are excluded. "
+    "EXACT MATCH RULE: a genuine match for the requested role in the target city scores 7-10, "
+    "based on the enriched profile — solid relevant experience, stable tenure (no endless short "
+    "stints) and a salary that fits the budget push the score to the top of that range. "
+    "RELEVANCE RULE: judge relevance semantically, not by substring. Direct synonyms of the exact "
+    "role score 7-10. Closely related roles that a business could still hire and train score 5-6 "
+    "and MUST include the exact note \"Смежный опыт\" in one of their pros (for \"бариста\": "
+    "\"бармен\", \"сотрудник кофейни\", \"продавец-кассир в кофейню\"; for \"слесарь\": "
+    "\"монтажник\", \"механик\"). Give clearly unrelated professions (e.g. driver, accountant, "
+    "call-centre operator) a score of 1 so they are excluded. "
+    "GRADE RULE: for line/operational staff (e.g. \"бариста\", \"продавец-кассир\", \"слесарь\", "
+    "\"курьер\") strictly exclude overqualified management and executive profiles such as "
+    "\"директор ресторана\", \"управляющий\" or \"руководитель отдела\" — give them a score of 1, "
+    "even if their experience looks impressive. "
     "NEVER return an empty list when relevant or related candidates exist — prefer showing related "
     "profiles over nothing. "
     f"Return the best 3 to {MAX_CANDIDATES} candidates (at least 3 when that many are available), "
@@ -53,9 +60,12 @@ _SCORE_SYSTEM_PROMPT = (
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
-    '"pros": ["<factual strength taken from the resume>", ...], '
+    '"pros": ["<concrete extracted fact, e.g. 4 years as a barista, last job at Coffee Bean, '
+    'expects 60 000 RUB>", ...], '
     '"risks": ["<factual risk, e.g. frequent job changes or missing required experience>", ...], '
     '"question": "<one practical question to check this candidate at the interview>"}]}. '
+    "In \"pros\" always surface the concrete facts extracted from the profile — years of "
+    "experience, last workplaces and salary expectation — instead of generic praise. "
     "All human-readable text (experience, pros, risks, question) MUST be written in Russian. "
     "Never invent candidates and only use ids that were provided to you."
 )
@@ -69,6 +79,51 @@ _JSON_FORMAT_INSTRUCTION = (
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
 MAX_SCORED_RESUMES = 25
+
+# --- Grade protection ----------------------------------------------------------
+# Line/operational roles where hiring managers do not want overqualified staff.
+_OPERATIONAL_ROLE_MARKERS = (
+    "бариста",
+    "продавец",
+    "кассир",
+    "слесарь",
+    "курьер",
+    "официант",
+    "повар",
+    "грузчик",
+    "уборщик",
+    "комплектовщик",
+    "кладовщик",
+    "промоутер",
+)
+# Management/executive markers that make a profile overqualified for line staff.
+_EXECUTIVE_MARKERS = (
+    "директор",
+    "управляющ",
+    "руководител",
+    "супервайзер",
+    "head of",
+    "chief",
+    "собственник",
+    "владелец бизнеса",
+    "топ-менедж",
+)
+
+
+def _is_operational_role(filters: dict[str, Any]) -> bool:
+    """True when the requested role is line/operational staff."""
+    text = " ".join(str(k) for k in (filters.get("keywords") or [])).lower()
+    if not text:
+        text = " ".join(str(k) for k in (filters.get("keywords_list") or [])).lower()
+    return any(marker in text for marker in _OPERATIONAL_ROLE_MARKERS)
+
+
+def is_overqualified(resume: dict[str, Any]) -> bool:
+    """True when a resume looks like an overqualified manager/executive."""
+    haystack = " ".join(
+        str(resume.get(field) or "") for field in ("title", "about")
+    ).lower()
+    return any(marker in haystack for marker in _EXECUTIVE_MARKERS)
 
 
 def _strip_code_fences(text: str) -> str:
@@ -247,13 +302,15 @@ async def score_resumes(
 
     All fetched resumes (up to MAX_SCORED_RESUMES) are passed straight to the LLM
     so it can judge semantic relevance itself (e.g. "сотрудник кофейни" or
-    "бармен" for "Бариста") instead of a brittle substring pre-filter. Only
-    candidates the model scores below PARTIAL_CANDIDATE_SCORE are dropped (notably
-    the score-1 unrelated professions). The best up to MAX_CANDIDATES are returned
-    with honest scores, factual pros/risks and one interview question; scores
-    below MIN_CANDIDATE_SCORE are flagged as partial matches. A raw-resume
-    fallback is used only when the LLM itself is unavailable. Every card keeps its
-    real URL.
+    "бармен" for "Бариста") instead of a brittle substring pre-filter. Candidates
+    the model scores below PARTIAL_CANDIDATE_SCORE are dropped (notably the
+    score-1 unrelated professions). When the requested role is line/operational
+    staff, grade protection additionally drops overqualified manager/executive
+    profiles even if the model scored them highly. The best up to MAX_CANDIDATES
+    are returned with honest scores, factual pros/risks and one interview
+    question; scores below MIN_CANDIDATE_SCORE are flagged as partial matches. A
+    raw-resume fallback is used only when the LLM itself is unavailable. Every
+    card keeps its real URL.
     """
     if not raw_resumes:
         return []
@@ -275,6 +332,7 @@ async def score_resumes(
         logger.warning("score_resumes returned no candidate list; using fallback.")
         return _fallback_candidates(resumes)
 
+    grade_protect = _is_operational_role(filters)
     accepted: list[dict[str, Any]] = []
     for item in candidates:
         if not isinstance(item, dict):
@@ -283,6 +341,15 @@ async def score_resumes(
         if resume is None:
             # Model referenced an unknown id; skip to avoid broken links.
             logger.warning("score_resumes referenced unknown id=%r", item.get("id"))
+            continue
+
+        # Grade protection: never show an overqualified executive for line staff,
+        # even if the model scored it highly.
+        if grade_protect and is_overqualified(resume):
+            logger.info(
+                "Grade protection: dropped overqualified candidate id=%s",
+                item.get("id"),
+            )
             continue
 
         try:
