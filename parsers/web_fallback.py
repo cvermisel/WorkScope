@@ -20,20 +20,19 @@ MAX_QUERIES = 4
 
 
 def _build_queries(filters: dict[str, Any]) -> list[str]:
-    """Build site-restricted search queries for the major job boards."""
+    """Build HeadHunter-focused web-search queries.
+
+    Other boards (Avito / Rabota / SuperJob) are covered by search_api_parser,
+    so this module concentrates on hh.ru to avoid redundant requests.
+    """
     keywords = " ".join(str(k) for k in (filters.get("keywords") or []))
     city = str(filters.get("city") or "")
     base = " ".join(p for p in (keywords, city) if p).strip()
 
     if base:
-        return [
-            f"site:hh.ru/resume {base}",
-            f"site:avito.ru {base} резюме",
-            f"site:rabota.ru резюме {base}",
-            f"site:superjob.ru резюме {base}",
-        ][:MAX_QUERIES]
+        return [f"site:hh.ru/resume {base}"][:MAX_QUERIES]
 
-    return ["site:hh.ru/resume вакансия резюме"][:MAX_QUERIES]
+    return ["site:hh.ru/resume"][:MAX_QUERIES]
 
 
 def _decode_ddg_url(href: str) -> Optional[str]:

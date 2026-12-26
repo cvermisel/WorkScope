@@ -22,7 +22,7 @@ from aiogram.types import (
 
 import db
 import llm_service
-from config import MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
+from config import ADMIN_IDS, MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
 from parsers import aggregator
 from parsers.common import source_badge
 
@@ -171,11 +171,12 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "search_start")
 async def cb_search_start(callback: CallbackQuery, state: FSMContext) -> None:
     """Gate the search behind access rights, then ask for the description."""
+    is_admin = callback.from_user.id in ADMIN_IDS
     user = await db.get_user(callback.from_user.id)
     has_sub = db.has_active_subscription(user)
     free_left = user["free_searches_left"] if user else 0
 
-    if not has_sub and free_left <= 0:
+    if not is_admin and not has_sub and free_left <= 0:
         await callback.message.answer(
             "🚫 Бесплатные поиски закончились.\n\n"
             f"Оформите подписку за {SUBSCRIPTION_PRICE_RUB} ₽/мес, чтобы получить "
@@ -216,12 +217,33 @@ async def process_candidate_query(
         "🔭 WorkScope сканирует базу и отсеивает неподходящих кандидатов..."
     )
 
+    async def _progress(text: str) -> None:
+        """Smoothly edit the status message; never break the flow on failure."""
+        try:
+            await status.edit_text(text)
+        except Exception:  # noqa: BLE001 - a failed edit must not abort the search
+            logger.debug("Could not update status message.", exc_info=True)
+
     try:
+        await _progress(
+            "🔭 <b>WorkScope</b> анализирует запрос и подбирает ключевые слова..."
+        )
         filters = await llm_service.parse_user_query(raw_text)
+
+        await _progress(
+            "🔭 <b>WorkScope</b> сканирует площадки: HH.ru, Авито, Работа.ру, "
+            "SuperJob и Telegram...\n\n⏳ Обычно это занимает до минуты."
+        )
         result = await aggregator.aggregate_resumes(filters)
+
+        if result.raw_count:
+            await _progress(
+                f"🧠 Нашли <b>{result.raw_count}</b> резюме. ИИ оценивает "
+                "кандидатов и отсеивает неподходящих..."
+            )
     except Exception as exc:  # noqa: BLE001 - keep the bot responsive on failure
         logger.exception("Search pipeline failed for user %s: %s", user_id, exc)
-        await status.edit_text(
+        await _progress(
             "⚠️ Сервис временно недоступен. Попробуйте ещё раз через минуту."
         )
         return
@@ -229,7 +251,10 @@ async def process_candidate_query(
     # Nothing was retrieved from any source (likely a temporary IP block):
     # inform the user and do NOT charge the search.
     if result.raw_count == 0:
-        await status.delete()
+        try:
+            await status.delete()
+        except Exception:  # noqa: BLE001 - deleting an old message is best-effort
+            logger.debug("Could not delete status message.", exc_info=True)
         await message.answer(
             "⚠️ Не удалось получить резюме ни с одной площадки — источники "
             "временно ограничили доступ с нашего сервера.\n\n"
@@ -239,13 +264,18 @@ async def process_candidate_query(
         )
         return
 
-    # Charge the search and persist the log entry.
+    # Charge the search and persist the log entry. Admins (ADMIN_IDS) and active
+    # subscribers always search for free.
     user = await db.get_user(user_id)
-    if not db.has_active_subscription(user):
+    is_admin = user_id in ADMIN_IDS
+    if not is_admin and not db.has_active_subscription(user):
         await db.deduct_free_search(user_id)
     await db.log_search(user_id, raw_text, filters)
 
-    await status.delete()
+    try:
+        await status.delete()
+    except Exception:  # noqa: BLE001 - deleting an old message is best-effort
+        logger.debug("Could not delete status message.", exc_info=True)
 
     if not result.candidates:
         await message.answer(
@@ -257,10 +287,22 @@ async def process_candidate_query(
         return
 
     shown = result.candidates[:MAX_CANDIDATES]
-    await message.answer(
-        f"✅ Нашли <b>{len(shown)}</b> сильных кандидатов "
-        f"(источники: {escape(', '.join(result.sources)) or '—'}):"
-    )
+    sources_text = escape(", ".join(result.sources)) if result.sources else "—"
+    has_partial = any(candidate.get("partial") for candidate in shown)
+
+    if has_partial:
+        header = (
+            f"🔎 <b>Нашли {len(shown)} близких кандидатов</b> "
+            f"(источники: {sources_text}):\n\n"
+            "<i>Точных совпадений не нашлось — показываем ближайшие варианты, "
+            "они помечены «⚠️ Частичное совпадение».</i>"
+        )
+    else:
+        header = (
+            f"✅ Нашли <b>{len(shown)}</b> сильных кандидатов "
+            f"(источники: {sources_text}):"
+        )
+    await message.answer(header)
     for index, candidate in enumerate(shown, start=1):
         await _send_candidate_card(message, index, candidate)
 
@@ -282,8 +324,8 @@ async def _send_candidate_card(
     """Render and send a single candidate card with a resume link."""
     name = escape(str(candidate.get("name") or "Кандидат"))
     age = candidate.get("age")
-    age_text = f", {age} лет" if age else ""
-    score = candidate.get("score", 0)
+    age_text = escape(f", {age} лет") if age else ""
+    score = escape(str(candidate.get("score", 0)))
     experience = escape(str(candidate.get("experience") or "—"))
 
     source = candidate.get("source") or source_badge(str(candidate.get("resume_url") or ""))
@@ -292,9 +334,15 @@ async def _send_candidate_card(
     lines = [
         f"👤 <b>{index}. {name}</b>{age_text}",
         f"{badge} · ⭐ <b>Оценка: {score}/10</b>",
-        "",
-        f"💼 <b>Опыт:</b> {experience}",
     ]
+    if candidate.get("partial"):
+        lines.append("⚠️ <b>Частичное совпадение</b>")
+    lines.extend(
+        [
+            "",
+            f"💼 <b>Опыт:</b> {experience}",
+        ]
+    )
 
     pros = candidate.get("pros") or []
     if pros:

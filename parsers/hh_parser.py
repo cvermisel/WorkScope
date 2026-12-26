@@ -1,12 +1,13 @@
 """HeadHunter (hh.ru) parser.
 
-Uses two strategies:
-  1. the official JSON API (``api.hh.ru/resumes``) when ``HH_ACCESS_TOKEN`` is
-     configured;
+Strategies, in order:
+  1. official JSON API (``api.hh.ru/resumes``) with the mandatory
+     ``HH-User-Agent`` header and an optional bearer token;
   2. public web search (``hh.ru/search/resume``) as a token-free fallback.
 
-Both return uniformly shaped candidate dicts tagged with the ``HH.ru`` source.
-Every failure degrades to an empty list so the aggregator can continue.
+City names are resolved to hh.ru ``area`` IDs dynamically through
+``api.hh.ru/suggests/areas`` (with a fast local cache). Search keywords are
+expanded with LLM-generated synonyms so even small cities return real resumes.
 """
 
 import logging
@@ -15,18 +16,19 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from config import HH_ACCESS_TOKEN
+from config import HH_ACCESS_TOKEN, HH_USER_AGENT
 from parsers import common
 
 logger = logging.getLogger(__name__)
 
 HH_API_URL = "https://api.hh.ru/resumes"
+HH_SUGGESTS_AREAS_URL = "https://api.hh.ru/suggests/areas"
 HH_WEB_SEARCH_URL = "https://hh.ru/search/resume"
 HH_BASE = "https://hh.ru"
 
 SOURCE = "HH.ru"
 
-# hh.ru area IDs for major Russian cities.
+# Fast path for common cities; anything else is resolved dynamically.
 HH_AREA_IDS: dict[str, int] = {
     "москва": 1,
     "moscow": 1,
@@ -51,80 +53,142 @@ HH_AREA_IDS: dict[str, int] = {
     "краснодар": 53,
 }
 
+# Cache of city -> area id (including negative results) to avoid repeat calls.
+_area_cache: dict[str, Optional[int]] = {}
 
-def _resolve_area(city: Optional[str]) -> Optional[int]:
-    """Map a free-text city name to an hh.ru area ID."""
+# Cap the number of phrases we fan out per search to stay within time budgets.
+MAX_PHRASES = 2
+
+
+def _api_headers() -> dict[str, str]:
+    """Headers required by the HH API (HH-User-Agent is mandatory)."""
+    headers = {"HH-User-Agent": HH_USER_AGENT}
+    if HH_ACCESS_TOKEN:
+        headers["Authorization"] = f"Bearer {HH_ACCESS_TOKEN}"
+    return headers
+
+
+async def _resolve_area(
+    session: common.aiohttp.ClientSession, city: Optional[str]
+) -> Optional[int]:
+    """Resolve a Russian city name to an hh.ru area ID, dynamically if needed."""
     if not city:
         return None
-    return HH_AREA_IDS.get(city.strip().lower())
+
+    key = city.strip().lower()
+    if key in _area_cache:
+        return _area_cache[key]
+
+    area = HH_AREA_IDS.get(key)
+    if area is None:
+        area = await _lookup_area(session, city)
+
+    _area_cache[key] = area
+    return area
 
 
-def _build_text(filters: dict[str, Any]) -> str:
-    """Build the search text from keywords and must-have requirements."""
-    parts = list(filters.get("keywords") or [])
-    parts.extend(filters.get("must_have") or [])
-    return " ".join(str(p) for p in parts).strip()
+async def _lookup_area(
+    session: common.aiohttp.ClientSession, city: str
+) -> Optional[int]:
+    """Query the hh.ru suggests endpoint for a free-text city name."""
+    try:
+        data = await common.fetch_json(
+            session,
+            HH_SUGGESTS_AREAS_URL,
+            params={"text": city},
+            headers=_api_headers(),
+        )
+    except Exception as exc:  # noqa: BLE001 - resolution is best effort
+        logger.info("Area lookup failed for %r: %s", city, exc)
+        return None
+
+    for item in data.get("items", []) if isinstance(data, dict) else []:
+        raw_id = item.get("id")
+        if raw_id is None:
+            continue
+        try:
+            return int(raw_id)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
-    """Search hh.ru resumes through the API and/or public web search."""
+    """Search hh.ru resumes across all synonym phrases via API and/or web."""
+    phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
     results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
     session = common.new_session()
     try:
-        results.extend(await _search_api(session, filters, limit))
-        if len(results) < limit:
-            results.extend(
-                await _search_web(session, filters, limit - len(results))
-            )
+        area = await _resolve_area(session, filters.get("city"))
+        for phrase in phrases:
+            if len(results) >= limit:
+                break
+            remaining = limit - len(results)
+            for batch in (
+                await _search_api(session, filters, phrase, area, remaining),
+                await _search_web(session, filters, phrase, area, remaining),
+            ):
+                for item in batch:
+                    url = item.get("resume_url")
+                    if url and url not in seen:
+                        seen.add(url)
+                        results.append(item)
     finally:
         await session.close()
+
     return results[:limit]
 
 
 async def _search_api(
-    session: Any, filters: dict[str, Any], limit: int
+    session: common.aiohttp.ClientSession,
+    filters: dict[str, Any],
+    phrase: str,
+    area: Optional[int],
+    limit: int,
 ) -> list[dict[str, Any]]:
-    """Query the official resumes API (requires an access token)."""
-    if not HH_ACCESS_TOKEN:
-        logger.info("HH_ACCESS_TOKEN missing; skipping hh.ru API.")
+    """Query the official resumes API."""
+    if limit <= 0:
         return []
 
     params: dict[str, Any] = {"per_page": min(limit, 25)}
-    text = _build_text(filters)
-    if text:
-        params["text"] = text
-    area = _resolve_area(filters.get("city"))
+    if phrase:
+        params["text"] = phrase
     if area is not None:
         params["area"] = area
 
-    headers = {"Authorization": f"Bearer {HH_ACCESS_TOKEN}"}
     try:
-        async with session.get(HH_API_URL, params=params, headers=headers) as resp:
-            if resp.status in (401, 403, 429):
-                logger.info("hh.ru API rejected request (HTTP %s).", resp.status)
-                return []
-            if resp.status >= 400:
-                logger.warning("hh.ru API error HTTP %s.", resp.status)
-                return []
-            data = await resp.json()
+        data = await common.fetch_json(
+            session, HH_API_URL, params=params, headers=_api_headers()
+        )
+    except common.RateLimitedError as exc:
+        logger.info("hh.ru API rate limited: %s", exc)
+        return []
     except Exception as exc:  # noqa: BLE001 - degrade to empty list
         logger.warning("hh.ru API request failed: %s", exc)
         return []
 
-    return [_map_api_resume(item) for item in data.get("items", [])][:limit]
+    items = data.get("items", []) if isinstance(data, dict) else []
+    return [_map_api_resume(item) for item in items][:limit]
 
 
 async def _search_web(
-    session: Any, filters: dict[str, Any], limit: int
+    session: common.aiohttp.ClientSession,
+    filters: dict[str, Any],
+    phrase: str,
+    area: Optional[int],
+    limit: int,
 ) -> list[dict[str, Any]]:
     """Scrape the public hh.ru resume search page."""
+    if limit <= 0:
+        return []
+
     params: dict[str, Any] = {}
-    text = _build_text(filters)
-    if text:
-        params["text"] = text
-    area = _resolve_area(filters.get("city"))
+    if phrase:
+        params["text"] = phrase
     if area is not None:
         params["area"] = area
 
