@@ -40,36 +40,22 @@ class SearchStates(StatesGroup):
     waiting_requirements = State()
 
 
-# Quick-pick options for each step (a user can always type a custom value too).
-CITY_OPTIONS: list[str] = [
-    "Москва",
-    "Санкт-Петербург",
-    "Иркутск",
-    "Новосибирск",
-    "Екатеринбург",
-]
-ROLE_OPTIONS: list[str] = [
-    "Бариста",
-    "Продавец-кассир",
-    "Менеджер по продажам",
-    "Администратор",
-    "Курьер",
-]
-# Label -> maximum salary in RUB (None means "any budget").
-SALARY_OPTIONS: list[tuple[str, int | None]] = [
-    ("До 45 000 ₽", 45000),
-    ("До 65 000 ₽", 65000),
-    ("До 90 000 ₽", 90000),
-    ("До 130 000 ₽", 130000),
-    ("Не важно", None),
-]
-
-CITY_QUESTION = "📍 Шаг 1/4. В каком городе ищем сотрудника?"
-ROLE_QUESTION = "💼 Шаг 2/4. На какую должность ищем кандидата?"
-SALARY_QUESTION = "💰 Шаг 3/4. Укажите максимальный бюджет по зарплате:"
+CITY_QUESTION = (
+    "📍 Шаг 1/4. Напишите город поиска "
+    "(например: Иркутск, Москва, Краснодар):"
+)
+ROLE_QUESTION = (
+    "💼 Шаг 2/4. Напишите должность или специальность "
+    "(например: бариста, слесарь, автомеханик, бухгалтер):"
+)
+SALARY_QUESTION = (
+    "💰 Шаг 3/4. Укажите максимальный бюджет по зарплате в рублях "
+    "(например: 65000) или нажмите «⏭ Пропустить»:"
+)
 REQUIREMENTS_QUESTION = (
     "📋 Шаг 4/4. Укажите конкретные требования к опыту или стоп-факторы "
-    "(например: опыт от 1 года, без смены работы каждые 2 месяца):"
+    "(например: опыт от 1 года, без смены работы каждые 2 месяца) "
+    "или нажмите «⏭ Пропустить»:"
 )
 
 
@@ -136,46 +122,27 @@ def paywall_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _choice_keyboard(
-    prefix: str, options: list[tuple[str, str]]
-) -> InlineKeyboardMarkup:
-    """Two-column keyboard of quick options with a trailing cancel row."""
-    rows: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
-    for label, value in options:
-        row.append(
-            InlineKeyboardButton(text=label, callback_data=f"{prefix}:{value}")
-        )
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="main_menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def city_keyboard() -> InlineKeyboardMarkup:
-    """Quick city choices for step 1 (plus 'Cancel')."""
-    return _choice_keyboard("city", [(city, city) for city in CITY_OPTIONS])
-
-
-def role_keyboard() -> InlineKeyboardMarkup:
-    """Quick role choices for step 2 (plus 'Cancel')."""
-    return _choice_keyboard("role", [(role, role) for role in ROLE_OPTIONS])
+def cancel_keyboard() -> InlineKeyboardMarkup:
+    """Single 'Cancel' button shown on the city and role steps."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="main_menu")]
+        ]
+    )
 
 
 def salary_keyboard() -> InlineKeyboardMarkup:
-    """Quick salary-budget choices for step 3 (plus 'Cancel')."""
-    options = [
-        (label, "any" if value is None else str(value))
-        for label, value in SALARY_OPTIONS
-    ]
-    return _choice_keyboard("salary", options)
+    """Step 3 keyboard: skip the optional salary budget or cancel."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⏭ Пропустить", callback_data="skip_salary")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="main_menu")],
+        ]
+    )
 
 
 def requirements_keyboard() -> InlineKeyboardMarkup:
-    """Requirements step keyboard: skip-to-search plus 'Cancel'."""
+    """Step 4 keyboard: skip-to-search plus 'Cancel'."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -317,68 +284,48 @@ async def cb_search_start(callback: CallbackQuery, state: FSMContext) -> None:
 
     await state.set_state(SearchStates.waiting_city)
     await state.update_data(city=None, role=None, salary_max=None, requirements=None)
-    await callback.message.answer(CITY_QUESTION, reply_markup=city_keyboard())
+    await callback.message.answer(CITY_QUESTION, reply_markup=cancel_keyboard())
     await callback.answer()
 
 
 # --- Step 1: city --------------------------------------------------------------
 
 
-@router.callback_query(F.data.startswith("city:"))
-async def cb_pick_city(callback: CallbackQuery, state: FSMContext) -> None:
-    """Step 1 answered via quick-pick; move on to the role."""
-    city = callback.data.split(":", 1)[1].strip()
-    await state.update_data(city=city)
-    await state.set_state(SearchStates.waiting_role)
-    await _show_step(callback, ROLE_QUESTION, role_keyboard())
-    await callback.answer()
-
-
 @router.message(SearchStates.waiting_city, F.text)
 async def step_city_text(message: Message, state: FSMContext) -> None:
-    """Step 1 answered with a custom city; move on to the role."""
+    """Step 1 answered with a city; move on to the role."""
     city = (message.text or "").strip()
     if not city:
         await message.answer(
-            "Пожалуйста, выберите город кнопкой или напишите его текстом.",
-            reply_markup=city_keyboard(),
+            "Пожалуйста, напишите город текстом.",
+            reply_markup=cancel_keyboard(),
         )
         return
     await state.update_data(city=city)
     await state.set_state(SearchStates.waiting_role)
-    await message.answer(ROLE_QUESTION, reply_markup=role_keyboard())
+    await message.answer(ROLE_QUESTION, reply_markup=cancel_keyboard())
 
 
 @router.message(SearchStates.waiting_city, ~F.text)
 async def step_city_non_text(message: Message) -> None:
     """Nudge the user when step 1 receives something other than text."""
     await message.answer(
-        "Пожалуйста, выберите город кнопкой или напишите его текстом.",
-        reply_markup=city_keyboard(),
+        "Пожалуйста, напишите город текстом.",
+        reply_markup=cancel_keyboard(),
     )
 
 
 # --- Step 2: role --------------------------------------------------------------
 
 
-@router.callback_query(F.data.startswith("role:"))
-async def cb_pick_role(callback: CallbackQuery, state: FSMContext) -> None:
-    """Step 2 answered via quick-pick; move on to the salary budget."""
-    role = callback.data.split(":", 1)[1].strip()
-    await state.update_data(role=role)
-    await state.set_state(SearchStates.waiting_salary)
-    await _show_step(callback, SALARY_QUESTION, salary_keyboard())
-    await callback.answer()
-
-
 @router.message(SearchStates.waiting_role, F.text)
 async def step_role_text(message: Message, state: FSMContext) -> None:
-    """Step 2 answered with a custom role; move on to the salary budget."""
+    """Step 2 answered with a role; move on to the salary budget."""
     role = (message.text or "").strip()
     if not role:
         await message.answer(
-            "Пожалуйста, выберите должность кнопкой или напишите её текстом.",
-            reply_markup=role_keyboard(),
+            "Пожалуйста, напишите должность текстом.",
+            reply_markup=cancel_keyboard(),
         )
         return
     await state.update_data(role=role)
@@ -390,20 +337,18 @@ async def step_role_text(message: Message, state: FSMContext) -> None:
 async def step_role_non_text(message: Message) -> None:
     """Nudge the user when step 2 receives something other than text."""
     await message.answer(
-        "Пожалуйста, выберите должность кнопкой или напишите её текстом.",
-        reply_markup=role_keyboard(),
+        "Пожалуйста, напишите должность текстом.",
+        reply_markup=cancel_keyboard(),
     )
 
 
 # --- Step 3: salary ------------------------------------------------------------
 
 
-@router.callback_query(F.data.startswith("salary:"))
-async def cb_pick_salary(callback: CallbackQuery, state: FSMContext) -> None:
-    """Step 3 answered via quick-pick; move on to the requirements."""
-    raw = callback.data.split(":", 1)[1].strip()
-    salary_max = None if raw == "any" else _parse_salary(raw)
-    await state.update_data(salary_max=salary_max)
+@router.callback_query(F.data == "skip_salary")
+async def cb_skip_salary(callback: CallbackQuery, state: FSMContext) -> None:
+    """Step 3 skipped (no budget limit); move on to the requirements."""
+    await state.update_data(salary_max=None)
     await state.set_state(SearchStates.waiting_requirements)
     await _show_step(callback, REQUIREMENTS_QUESTION, requirements_keyboard())
     await callback.answer()
@@ -411,7 +356,7 @@ async def cb_pick_salary(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(SearchStates.waiting_salary, F.text)
 async def step_salary_text(message: Message, state: FSMContext) -> None:
-    """Step 3 answered with a custom budget; move on to the requirements."""
+    """Step 3 answered with a budget; move on to the requirements."""
     salary_max = _parse_salary(message.text or "")
     await state.update_data(salary_max=salary_max)
     await state.set_state(SearchStates.waiting_requirements)
@@ -422,7 +367,7 @@ async def step_salary_text(message: Message, state: FSMContext) -> None:
 async def step_salary_non_text(message: Message) -> None:
     """Nudge the user when step 3 receives something other than text."""
     await message.answer(
-        "Пожалуйста, выберите бюджет кнопкой или введите сумму числом.",
+        "Пожалуйста, введите сумму числом или нажмите «⏭ Пропустить».",
         reply_markup=salary_keyboard(),
     )
 
