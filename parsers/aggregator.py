@@ -48,11 +48,13 @@ class AggregationResult:
     Attributes:
         candidates: scored, ranked candidates ready for the UI (<= 5).
         raw_count: number of unique real resumes collected across sources.
+        relevant_count: number of resumes that passed the strict role filter.
         sources: source badges that returned at least one resume.
     """
 
     candidates: list[dict[str, Any]] = field(default_factory=list)
     raw_count: int = 0
+    relevant_count: int = 0
     sources: list[str] = field(default_factory=list)
 
 
@@ -111,16 +113,35 @@ async def collect_resumes(
 
 
 async def aggregate_resumes(filters: dict[str, Any]) -> AggregationResult:
-    """Collect resumes and score/rank them through the LLM.
+    """Collect resumes, drop unrelated professions, then score/rank the rest.
 
     Returns an AggregationResult so callers can distinguish "no real resumes
-    found" (raw_count == 0) from "found but none matched the filters".
+    found" (raw_count == 0) from "found but none relevant" (relevant_count == 0)
+    and "found but none matched" (empty candidates).
     """
     raw_resumes, sources = await collect_resumes(filters)
     if not raw_resumes:
         return AggregationResult(candidates=[], raw_count=0, sources=[])
 
-    candidates = await llm_service.score_resumes(filters, raw_resumes)
+    # Strict role relevance: discard candidates whose title/summary has zero
+    # overlap with the target role before spending any LLM call on them.
+    relevant = llm_service.filter_relevant(filters, raw_resumes)
+    if not relevant:
+        logger.info(
+            "No role-relevant candidates among %s resumes; skipping scoring.",
+            len(raw_resumes),
+        )
+        return AggregationResult(
+            candidates=[],
+            raw_count=len(raw_resumes),
+            relevant_count=0,
+            sources=sources,
+        )
+
+    candidates = await llm_service.score_resumes(filters, relevant)
     return AggregationResult(
-        candidates=candidates, raw_count=len(raw_resumes), sources=sources
+        candidates=candidates,
+        raw_count=len(raw_resumes),
+        relevant_count=len(relevant),
+        sources=sources,
     )

@@ -264,27 +264,35 @@ async def process_candidate_query(
         )
         return
 
-    # Charge the search and persist the log entry. Admins (ADMIN_IDS) and active
+    try:
+        await status.delete()
+    except Exception:  # noqa: BLE001 - deleting an old message is best-effort
+        logger.debug("Could not delete status message.", exc_info=True)
+
+    # Resumes were found, but none matched the requested role. Never show
+    # unrelated professions, and do NOT charge the search.
+    if not result.candidates:
+        logger.info(
+            "No matching candidates for user %s (raw=%s, relevant=%s).",
+            user_id,
+            result.raw_count,
+            result.relevant_count,
+        )
+        await message.answer(
+            "🔍 <b>По вашему запросу точных кандидатов не найдено</b> — "
+            "попробуйте немного смягчить требования или расширить город.\n\n"
+            "Поиск <b>не списан</b>.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+
+    # Deliver value first, then charge. Admins (ADMIN_IDS) and active
     # subscribers always search for free.
     user = await db.get_user(user_id)
     is_admin = user_id in ADMIN_IDS
     if not is_admin and not db.has_active_subscription(user):
         await db.deduct_free_search(user_id)
     await db.log_search(user_id, raw_text, filters)
-
-    try:
-        await status.delete()
-    except Exception:  # noqa: BLE001 - deleting an old message is best-effort
-        logger.debug("Could not delete status message.", exc_info=True)
-
-    if not result.candidates:
-        await message.answer(
-            "😔 Мы нашли резюме на площадках, но ни одно не подошло под "
-            "описание достаточно хорошо.\n\n"
-            "Попробуйте смягчить требования или изменить ключевые навыки.",
-            reply_markup=main_menu_keyboard(),
-        )
-        return
 
     shown = result.candidates[:MAX_CANDIDATES]
     sources_text = escape(", ".join(result.sources)) if result.sources else "—"
