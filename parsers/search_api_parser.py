@@ -1,11 +1,13 @@
-"""Search-index parser for Avito Work, Rabota.ru and SuperJob.
+"""Search-index parser covering every major Russian job board at once.
 
-These boards aggressively block cloud server IPs, so instead of scraping them
-directly we query a search index:
+Boards such as Avito, Rabota.ru and SuperJob aggressively block cloud server
+IPs, so instead of scraping them directly we query a search index with a small
+number of combined queries (fewer Serper credits, one request per board group):
   1. Serper.dev (``SERPER_API_KEY``) when configured;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-Only real, direct resume links are returned.
+Query 1 covers hh.ru and Avito, query 2 covers Rabota.ru and SuperJob. Only
+real, direct resume links are returned.
 """
 
 import logging
@@ -22,25 +24,35 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Boards covered by this parser (Avito / Rabota / SuperJob).
-SITE_QUERIES = (
-    ("site:avito.ru", "резюме"),
-    ("site:rabota.ru", "резюме"),
-    ("site:superjob.ru", "резюме"),
-)
-MAX_SITE_QUERIES = 3
+# Two combined queries, each covering several boards at once to save Serper
+# credits. The value is the ``num`` (max results) requested for that query.
+SERPER_QUERIES: list[tuple[str, int]] = [
+    ("(site:hh.ru/resume OR site:avito.ru) резюме", 15),
+    ("(site:rabota.ru OR site:superjob.ru) резюме", 10),
+]
 
 
-def _build_query(prefix: str, suffix: str, filters: dict[str, Any]) -> str:
+def _role_text(filters: dict[str, Any]) -> str:
+    """Return the role keywords (falling back to the synonym list)."""
     keywords = " ".join(str(k) for k in (filters.get("keywords") or []))
-    city = str(filters.get("city") or "")
-    body = " ".join(p for p in (keywords, city) if p).strip()
-    return f"{prefix} {body} {suffix}".strip()
+    if not keywords:
+        keywords = " ".join(str(k) for k in (filters.get("keywords_list") or []))
+    return keywords.strip()
+
+
+def _build_query(prefix: str, filters: dict[str, Any]) -> str:
+    """Compose ``<prefix> <role> <city>`` (the prefix already holds 'резюме')."""
+    body = " ".join(
+        p for p in (_role_text(filters), str(filters.get("city") or "")) if p
+    )
+    return f"{prefix} {body}".strip()
 
 
 def _is_relevant(url: str) -> bool:
     """Keep only links that point at an actual resume page."""
     lowered = url.lower()
+    if "hh.ru" in lowered and "/resume/" in lowered:
+        return True
     if "avito.ru" in lowered and "/rezume" in lowered:
         return True
     if "rabota.ru" in lowered and "resume" in lowered:
@@ -74,10 +86,10 @@ async def _serper_search(
 
     session = common.new_session()
     try:
-        for prefix, mismatch in SITE_QUERIES[:MAX_SITE_QUERIES]:
+        for prefix, num in SERPER_QUERIES:
             if len(results) >= limit:
                 break
-            query = _build_query(prefix, mismatch, filters)
+            query = _build_query(prefix, filters)
             try:
                 data = await common.fetch_json(
                     session,
@@ -87,7 +99,7 @@ async def _serper_search(
                         "X-API-KEY": SERPER_API_KEY,
                         "Content-Type": "application/json",
                     },
-                    json_data={"q": query, "num": 20, "gl": "ru", "hl": "ru"},
+                    json_data={"q": query, "num": num, "gl": "ru", "hl": "ru"},
                 )
             except Exception as exc:  # noqa: BLE001 - fallback covers failures
                 logger.info("Serper query failed (%s): %s", query, exc)
@@ -127,10 +139,10 @@ async def _public_search(
 
     session = common.new_session()
     try:
-        for prefix, suffix in SITE_QUERIES[:MAX_SITE_QUERIES]:
+        for prefix, _num in SERPER_QUERIES:
             if len(results) >= limit:
                 break
-            query = _build_query(prefix, suffix, filters)
+            query = _build_query(prefix, filters)
             try:
                 html = await common.fetch_html(
                     session,

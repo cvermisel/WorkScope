@@ -40,11 +40,14 @@ _SCORE_SYSTEM_PROMPT = (
     "salary fit. Never invent facts, and never praise or penalise unstated soft skills (do NOT "
     "claim that someone is \"неконфликтный\" or \"быстро обучаемый\", and do NOT mark them down for "
     "lacking such traits). If a fact is not in the resume, do not mention it. "
-    "RELEVANCE RULE: judge relevance semantically, not by substring. Counting as relevant are the "
-    "target role and closely neighbouring roles (for \"Бариста\": \"сотрудник кофейни\", \"бармен\", "
-    "\"продавец-кассир в кофейню\"). Give clearly unrelated professions (e.g. driver, accountant, "
-    "call-centre operator) a score of 1 so they are excluded. "
-    "For relevant candidates score 0-10: 7-10 for strong matches and 5-6 for partial matches. "
+    "RELEVANCE RULE: judge relevance semantically, not by substring. Exact matches for the target "
+    "role (e.g. \"бариста\") and their direct synonyms score 7-10. Closely related roles that a "
+    "business could still hire and train score 5-6 and MUST include the exact note \"Смежный опыт\" "
+    "in one of their pros (for \"бариста\": \"бармен\", \"сотрудник кофейни\", \"продавец-кассир в "
+    "кофейню\"; for \"слесарь\": \"монтажник\", \"механик\"). Give clearly unrelated professions "
+    "(e.g. driver, accountant, call-centre operator) a score of 1 so they are excluded. "
+    "NEVER return an empty list when relevant or related candidates exist — prefer showing related "
+    "profiles over nothing. "
     f"Return the best 3 to {MAX_CANDIDATES} candidates (at least 3 when that many are available), "
     "ordered from best to worst. "
     "Reply with a single JSON object of the form "
@@ -65,7 +68,7 @@ _JSON_FORMAT_INSTRUCTION = (
 )
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
-MAX_SCORED_RESUMES = 20
+MAX_SCORED_RESUMES = 25
 
 
 def _strip_code_fences(text: str) -> str:
