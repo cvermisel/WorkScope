@@ -85,6 +85,10 @@ _JSON_FORMAT_INSTRUCTION = (
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
 MAX_SCORED_RESUMES = 25
 
+# Minimum number of candidates shown whenever real resumes were found, so the
+# business owner never receives an empty result for a non-empty search.
+MIN_OUTPUT_CANDIDATES = 3
+
 # --- Grade protection ----------------------------------------------------------
 # Line/operational roles where hiring managers do not want overqualified staff.
 _OPERATIONAL_ROLE_MARKERS = (
@@ -273,30 +277,51 @@ def _build_card(
     }
 
 
+def _factual_pros(resume: dict[str, Any]) -> list[str]:
+    """Build concrete pros from the resume's own facts (no invention)."""
+    pros: list[str] = []
+    title = str(resume.get("title") or "").strip()
+    if title:
+        pros.append(f"Должность: {title}")
+    years = resume.get("experience_years")
+    if years:
+        pros.append(f"Опыт работы: {years}")
+    salary = resume.get("salary")
+    if salary:
+        pros.append(f"Ожидания по зарплате: {salary}")
+    city = str(resume.get("city") or "").strip()
+    if city:
+        pros.append(f"Город: {city}")
+    return pros
+
+
+def _raw_card(resume: dict[str, Any], risk: str) -> dict[str, Any]:
+    """Build a candidate card straight from a raw resume (no LLM involvement)."""
+    return {
+        "id": resume.get("id"),
+        "name": resume.get("name") or "Кандидат",
+        "age": resume.get("age"),
+        "score": PARTIAL_CANDIDATE_SCORE,
+        "experience": (resume.get("about") or resume.get("title") or "").strip(),
+        "pros": _factual_pros(resume),
+        "risks": [risk],
+        "question": "",
+        "resume_url": resume.get("resume_url"),
+        "source": resume.get("source"),
+        "partial": True,
+    }
+
+
 def _fallback_candidates(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Guarantee a non-empty result when the LLM is unavailable or unhelpful.
 
     Returns the first few raw resumes as partial matches so the user always sees
     real candidates with working links.
     """
-    cards: list[dict[str, Any]] = []
-    for resume in raw_resumes[:MAX_PARTIAL_CANDIDATES]:
-        cards.append(
-            {
-                "id": resume.get("id"),
-                "name": resume.get("name") or "Кандидат",
-                "age": resume.get("age"),
-                "score": PARTIAL_CANDIDATE_SCORE,
-                "experience": (resume.get("about") or resume.get("title") or "").strip(),
-                "pros": [],
-                "risks": ["Оценено без участия ИИ — проверьте резюме вручную."],
-                "question": "",
-                "resume_url": resume.get("resume_url"),
-                "source": resume.get("source"),
-                "partial": True,
-            }
-        )
-    return cards
+    return [
+        _raw_card(resume, "Оценено без участия ИИ — проверьте резюме вручную.")
+        for resume in raw_resumes[:MAX_PARTIAL_CANDIDATES]
+    ]
 
 
 async def score_resumes(
@@ -313,9 +338,14 @@ async def score_resumes(
     staff, grade protection additionally drops overqualified manager/executive
     profiles even if the model scored them highly. The best up to MAX_CANDIDATES
     are returned with honest scores, factual pros/risks and one interview
-    question; scores below MIN_CANDIDATE_SCORE are flagged as partial matches. A
-    raw-resume fallback is used only when the LLM itself is unavailable. Every
-    card keeps its real URL.
+    question; scores below MIN_CANDIDATE_SCORE are flagged as partial matches.
+
+    A non-empty result is guaranteed whenever ``raw_resumes`` is non-empty: if
+    fewer than MIN_OUTPUT_CANDIDATES clear the bar, the best remaining scored
+    profiles are promoted to the 5/10 partial floor and, as a last resort, raw
+    resumes are shown, so the business owner never gets an empty list for a
+    non-empty search. Grade protection stays a hard filter, so an overqualified
+    executive is never used to hit the minimum. Every card keeps its real URL.
     """
     if not raw_resumes:
         return []
@@ -339,6 +369,10 @@ async def score_resumes(
 
     grade_protect = _is_operational_role(filters)
     accepted: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    # Scored candidates that fell below the bar, kept so we can still guarantee a
+    # non-empty result when nothing clears it.
+    deferred: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for item in candidates:
         if not isinstance(item, dict):
             continue
@@ -363,12 +397,45 @@ async def score_resumes(
             score = 0
 
         # Below the partial threshold (incl. the score-1 unrelated professions)
-        # the candidate is dropped rather than shown to the business owner.
+        # the candidate is set aside rather than shown, but may still be used to
+        # top up the guaranteed 3-5 result below.
         if score < PARTIAL_CANDIDATE_SCORE:
+            deferred.append((score, resume, item))
             continue
+        used_ids.add(str(resume.get("id")))
         accepted.append(
             _build_card(resume, item, score, partial=score < MIN_CANDIDATE_SCORE)
         )
 
     accepted.sort(key=lambda c: c["score"], reverse=True)
+
+    # Guarantee the top 3-5 output whenever raw resumes exist: if too few clear
+    # the bar, fill up with the best remaining scored profiles (honest score
+    # raised to the 5/10 partial floor) and, as a last resort, raw resumes.
+    if len(accepted) < MIN_OUTPUT_CANDIDATES:
+        deferred.sort(key=lambda entry: entry[0], reverse=True)
+        for _score, resume, item in deferred:
+            if len(accepted) >= MIN_OUTPUT_CANDIDATES:
+                break
+            resume_id = str(resume.get("id"))
+            if resume_id in used_ids:
+                continue
+            used_ids.add(resume_id)
+            accepted.append(
+                _build_card(resume, item, PARTIAL_CANDIDATE_SCORE, partial=True)
+            )
+        for resume in resumes:
+            if len(accepted) >= MIN_OUTPUT_CANDIDATES:
+                break
+            resume_id = str(resume.get("id"))
+            if resume_id in used_ids:
+                continue
+            # Grade protection remains a hard filter even for the top-up.
+            if grade_protect and is_overqualified(resume):
+                continue
+            used_ids.add(resume_id)
+            accepted.append(
+                _raw_card(resume, "Оценено без участия ИИ — проверьте резюме вручную.")
+            )
+
     return accepted[:MAX_CANDIDATES]

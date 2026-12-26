@@ -1,21 +1,22 @@
-"""Search-index parser covering every major Russian job board at once.
+"""Search-index parser covering the major Russian job boards at once.
 
-Boards such as Avito, Rabota.ru and SuperJob aggressively block cloud server
-IPs, so instead of scraping them directly we query a search index with a small
-number of focused queries (fewer Serper credits, one request per board group):
-  1. Serper.dev (``SERPER_API_KEY``) when configured;
+Boards such as Avito, Rabota.ru, SuperJob and Zarplata.ru aggressively block
+cloud server IPs, so instead of scraping them directly we query a search index:
+  1. Serper.dev (``SERPER_API_KEY``) when configured — two plain Google queries
+     run concurrently so both complete in ~1.5s;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-Google treats regional subdomains (``*.hh.ru``, ``*.superjob.ru``,
-``*.zarplata.ru`` ...) as separate from the root domain, so a query pinned to
-``site:hh.ru/resume`` silently excluded every city other than the ones Google
-maps to the root. The queries therefore match the root domain and its regional
-subdomains through ``inurl:`` path markers (``/resume/``, ``/rezume``) instead
-of a fixed subdomain, and the URL validation accepts any regional subdomain.
-This keeps searches working for Moscow, SPb, Irkutsk, Krasnoyarsk, Sochi,
-Vladivostok and small towns alike. Only real, direct resume links are returned.
+The queries are deliberately plain Google searches with no ``inurl:`` / path
+operators: Serper rejects those with ``HTTP 400``, and Google treats regional
+subdomains (``*.hh.ru``, ``*.superjob.ru`` ...) as separate from the root
+domain, so a path-pinned ``site:`` query silently excluded most cities. Plain
+``site:<board> {role} {city} резюме`` queries match the root domain and its
+regional subdomains nationwide, and URL validation accepts any regional
+subdomain — so Moscow, SPb, Irkutsk, Krasnoyarsk, Sochi, Vladivostok and small
+towns alike return results. Only real, direct resume links are returned.
 """
 
+import asyncio
 import logging
 import re
 from typing import Any, Optional
@@ -31,17 +32,14 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Universal queries: each matches the root board domain *and* all its regional
-# subdomains (Google indexes ``*.hh.ru`` separately from ``hh.ru``). ``inurl:``
-# pins the resume path so no fixed subdomain is required, keeping the search
-# nationwide. The value is the ``num`` (max results) requested for that query.
+# Two plain Google queries (no ``inurl:`` — Serper rejects it with HTTP 400),
+# run concurrently. The value is the ``num`` (max results) for that query.
 SERPER_QUERIES: list[tuple[str, int]] = [
-    ("site:hh.ru inurl:/resume/ {role} {city}", 15),
-    ("site:avito.ru inurl:/rezume {role} {city}", 10),
+    ("site:hh.ru {role} {city} резюме", 15),
     (
-        "резюме {role} {city} "
-        "(site:superjob.ru OR site:rabota.ru OR site:zarplata.ru)",
-        10,
+        "(site:avito.ru OR site:superjob.ru OR site:rabota.ru OR site:zarplata.ru) "
+        "{role} {city} резюме",
+        15,
     ),
 ]
 
@@ -109,51 +107,66 @@ async def search_resumes(
     return results[:limit]
 
 
+async def _serper_query(
+    session: common.aiohttp.ClientSession, query: str, num: int
+) -> dict[str, Any]:
+    """Run a single Serper Google query and return its JSON payload."""
+    return await common.fetch_json(
+        session,
+        SERPER_URL,
+        method="POST",
+        headers={
+            "X-API-KEY": SERPER_API_KEY,
+            "Content-Type": "application/json",
+        },
+        json_data={"q": query, "num": num, "gl": "ru", "hl": "ru"},
+    )
+
+
 async def _serper_search(
     filters: dict[str, Any], limit: int
 ) -> list[dict[str, Any]]:
-    """Query the Serper.dev Google index."""
-    results: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    """Query the Serper.dev Google index with both queries concurrently.
+
+    Running the two plain queries through ``asyncio.gather`` keeps the whole
+    source at roughly one request's latency (~1.5s) instead of the sequential
+    sum that previously tripped the per-source timeout.
+    """
+    queries = [(_build_query(template, filters), num) for template, num in SERPER_QUERIES]
 
     session = common.new_session()
     try:
-        for template, num in SERPER_QUERIES:
-            if len(results) >= limit:
-                break
-            query = _build_query(template, filters)
-            try:
-                data = await common.fetch_json(
-                    session,
-                    SERPER_URL,
-                    method="POST",
-                    headers={
-                        "X-API-KEY": SERPER_API_KEY,
-                        "Content-Type": "application/json",
-                    },
-                    json_data={"q": query, "num": num, "gl": "ru", "hl": "ru"},
-                )
-            except Exception as exc:  # noqa: BLE001 - fallback covers failures
-                logger.info("Serper query failed (%s): %s", query, exc)
-                continue
-
-            for item in (data or {}).get("organic", []):
-                url = item.get("link")
-                if not url or url in seen or not _is_relevant(url):
-                    continue
-                seen.add(url)
-                results.append(
-                    _build_candidate(
-                        url=url,
-                        title=item.get("title"),
-                        snippet=item.get("snippet"),
-                        filters=filters,
-                    )
-                )
-                if len(results) >= limit:
-                    break
+        payloads = await asyncio.gather(
+            *(_serper_query(session, query, num) for query, num in queries),
+            return_exceptions=True,
+        )
     finally:
         await session.close()
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for (query, _num), payload in zip(queries, payloads):
+        if isinstance(payload, BaseException):
+            # e.g. HTTP 400 from a malformed query — logged, never fatal.
+            logger.info("Serper query failed (%s): %s", query, payload)
+            continue
+        for item in (payload or {}).get("organic", []):
+            url = item.get("link")
+            if not url or url in seen or not _is_relevant(url):
+                continue
+            seen.add(url)
+            results.append(
+                _build_candidate(
+                    url=url,
+                    title=item.get("title"),
+                    snippet=item.get("snippet"),
+                    filters=filters,
+                )
+            )
+            if len(results) >= limit:
+                break
+        if len(results) >= limit:
+            break
 
     logger.info("Serper parser collected %s resumes.", len(results))
     return results
@@ -162,36 +175,38 @@ async def _serper_search(
 async def _public_search(
     filters: dict[str, Any], limit: int
 ) -> list[dict[str, Any]]:
-    """Fall back to the public DuckDuckGo HTML endpoint."""
+    """Fall back to the public DuckDuckGo HTML endpoint (queries concurrent)."""
     if limit <= 0:
         return []
 
-    results: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    queries = [_build_query(template, filters) for template, _num in SERPER_QUERIES]
 
     session = common.new_session()
     try:
-        for template, _num in SERPER_QUERIES:
-            if len(results) >= limit:
-                break
-            query = _build_query(template, filters)
-            try:
-                html = await common.fetch_html(
+        pages = await asyncio.gather(
+            *(
+                common.fetch_html(
                     session,
                     DDG_HTML_URL,
                     params={"q": query},
                     headers={"Accept": "text/html,application/xhtml+xml"},
                 )
-            except common.RateLimitedError as exc:
-                logger.info("DuckDuckGo rate limited: %s", exc)
-                continue
-            except Exception as exc:  # noqa: BLE001
-                logger.info("DuckDuckGo query failed (%s): %s", query, exc)
-                continue
-
-            _collect_ddg(html, filters, results, seen, limit)
+                for query in queries
+            ),
+            return_exceptions=True,
+        )
     finally:
         await session.close()
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for query, page in zip(queries, pages):
+        if len(results) >= limit:
+            break
+        if isinstance(page, BaseException):
+            logger.info("DuckDuckGo query failed (%s): %s", query, page)
+            continue
+        _collect_ddg(page, filters, results, seen, limit)
 
     logger.info("Public search fallback collected %s resumes.", len(results))
     return results
