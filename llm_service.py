@@ -26,6 +26,7 @@ from config import (
     MIN_CANDIDATE_SCORE,
     PARTIAL_CANDIDATE_SCORE,
 )
+from parsers import cities
 
 logger = logging.getLogger(__name__)
 
@@ -113,14 +114,20 @@ def _safe_json(content: Optional[str]) -> dict[str, Any]:
             try:
                 data = json.loads(text[start : end + 1])
             except (json.JSONDecodeError, TypeError) as exc:
-                logger.error("Failed to decode LLM JSON payload: %s | raw=%r", exc, content)
+                logger.error(
+                    "Failed to decode LLM JSON payload: %s | raw=%s",
+                    exc,
+                    repr(content)[:300],
+                )
                 return {}
         else:
-            logger.error("No JSON object found in LLM payload: %r", content)
+            logger.error(
+                "No JSON object found in LLM payload: raw=%s", repr(content)[:300]
+            )
             return {}
 
     if not isinstance(data, dict):
-        logger.error("LLM JSON payload is not an object: %r", data)
+        logger.error("LLM JSON payload is not an object: raw=%s", repr(data)[:300])
         return {}
     return data
 
@@ -138,7 +145,11 @@ def _extract_content(response: Any) -> str:
             data = json.loads(response)
             return data["choices"][0]["message"]["content"] or ""
         except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-            logger.error("Could not parse raw string LLM response: %s", exc)
+            logger.error(
+                "Could not parse raw string LLM response: %s | raw=%s",
+                exc,
+                repr(response)[:300],
+            )
             return ""
 
     try:
@@ -287,22 +298,38 @@ async def parse_user_query(raw_text: str) -> dict[str, Any]:
     """Turn a free-text request into structured filters (never raises).
 
     Falls back to a minimal filter object derived from the raw text if the LLM
-    call or the JSON parsing fails, so the pipeline can always continue.
+    call or the JSON parsing fails, so the pipeline can always continue. The city
+    is recovered directly from the raw text via a built-in dictionary of Russian
+    cities (and their declensions) so a failed/partial parse never degrades to a
+    Moscow-only search.
     """
-    fallback = _normalize_filters(
+    text_city = cities.extract_city(raw_text)
+    fallback_raw: dict[str, Any] = (
         {"keywords": [raw_text.strip()]} if raw_text.strip() else {}
     )
+    if text_city:
+        fallback_raw["city"] = text_city
+    fallback = _normalize_filters(fallback_raw)
 
     try:
         content = await _chat_json(_PARSE_SYSTEM_PROMPT, raw_text, temperature=0.2)
         parsed = _safe_json(content)
         if not parsed:
             logger.warning("parse_user_query got no usable JSON, using fallback.")
-            return fallback
-        return _normalize_filters(parsed)
+            result = fallback
+        else:
+            result = _normalize_filters(parsed)
+            if not result.get("city") and text_city:
+                # LLM omitted the city -> recover it from the request text instead
+                # of silently searching only Moscow.
+                result["city"] = text_city
     except Exception as exc:  # noqa: BLE001 - never let the bot crash on LLM errors
         logger.error("parse_user_query failed: %s", exc)
-        return fallback
+        result = fallback
+
+    # Keep the raw request so the source parsers can also recover the city.
+    result["raw_text"] = raw_text
+    return result
 
 
 def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:

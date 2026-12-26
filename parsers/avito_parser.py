@@ -11,44 +11,21 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from parsers import common
+from parsers import cities, common
 
 logger = logging.getLogger(__name__)
 
 AVITO_BASE = "https://www.avito.ru"
 SOURCE = "Авито"
 
-# City name -> Avito URL slug for major Russian cities.
-AVITO_CITY_SLUGS: dict[str, str] = {
-    "москва": "moskva",
-    "moscow": "moskva",
-    "санкт-петербург": "sankt-peterburg",
-    "спб": "sankt-peterburg",
-    "питер": "sankt-peterburg",
-    "екатеринбург": "ekaterinburg",
-    "новосибирск": "novosibirsk",
-    "иркутск": "irkutsk",
-    "казань": "kazan",
-    "нижний новгород": "nizhniy_novgorod",
-    "челябинск": "chelyabinsk",
-    "самара": "samara",
-    "омск": "omsk",
-    "ростов-на-дону": "rostov-na-donu",
-    "уфа": "ufa",
-    "красноярск": "krasnoyarsk",
-    "воронеж": "voronezh",
-    "пермь": "perm",
-    "волгоград": "volgograd",
-    "краснодар": "krasnodar",
-}
-DEFAULT_CITY_SLUG = "moskva"
-
 
 def _resolve_city_slug(city: Optional[str]) -> str:
-    """Map a city name to an Avito slug, defaulting to Moscow."""
-    if not city:
-        return DEFAULT_CITY_SLUG
-    return AVITO_CITY_SLUGS.get(city.strip().lower(), DEFAULT_CITY_SLUG)
+    """Map a city name to an Avito slug, falling back to all of Russia.
+
+    Never defaults to Moscow: an unknown/absent city searches the whole country
+    instead of silently returning only Moscow resumes.
+    """
+    return cities.city_slug(city) or cities.ALL_RUSSIA_SLUG
 
 
 def _build_query(filters: dict[str, Any]) -> str:
@@ -62,7 +39,7 @@ async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
     """Search public resumes on Avito Work."""
-    city = filters.get("city")
+    city = cities.recover_city(filters)
     slug = _resolve_city_slug(city)
     url = f"{AVITO_BASE}/{slug}/rezume"
     params: dict[str, Any] = {}
