@@ -64,7 +64,8 @@ _SCORE_SYSTEM_PROMPT = (
     "even if their experience looks impressive. "
     "Only ever output candidates with a score of 5 or higher; never pad the list with unrelated "
     "profiles. If no candidate is genuinely relevant, return an empty \"candidates\" list. "
-    f"Return up to {MAX_CANDIDATES} candidates, ordered from best to worst. "
+    f"Whenever several matching resumes exist, return the best 5 to {MAX_CANDIDATES} candidates, "
+    "ordered from the strongest matches (8-10) down to reliable backup options (5-7). "
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
@@ -292,10 +293,12 @@ async def score_resumes(
     dropped, and no raw fallback ever forces unrelated profiles into the output.
     When the requested role is line/operational staff, grade protection
     additionally drops overqualified manager/executive profiles even if the model
-    scored them highly. The best up to MAX_CANDIDATES (7) are returned across all
-    five boards with honest scores, factual pros/risks and one interview question.
-    Every card keeps its real URL and is presented cleanly — same-trade synonyms
-    are full valid matches, never labelled as partial.
+    scored them highly. Whenever several matching resumes exist the best 5 to
+    MAX_CANDIDATES (7) are returned across all five boards — strongest matches
+    (8-10) first, then reliable backup options (5-7) — with honest scores, factual
+    pros/risks and one interview question. Every card keeps its real URL and is
+    presented cleanly: same-trade synonyms are full valid matches, never labelled
+    as partial.
     """
     if not raw_resumes:
         return []

@@ -23,10 +23,11 @@ logger = logging.getLogger(__name__)
 
 # Default per-source wall-clock cap. Generous enough to absorb one request retry.
 PER_SOURCE_TIMEOUT = 20
-# The Serper parser fans its two queries out concurrently, so 15s is plenty for
-# both to finish (typically ~1.5s with HTTP 200) without ever timing out.
+# The Serper parser returns its deduplicated organic results as soon as its three
+# concurrent queries finish (~1.5s with HTTP 200), so 25s is a pure safety net —
+# generous enough that a slow tail never drops already-collected resumes.
 SOURCE_TIMEOUTS: dict[str, int] = {
-    "search_api": 15,
+    "search_api": 25,
 }
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
@@ -34,9 +35,10 @@ MAX_RAW_PROFILES = MAX_RAW_RESUMES
 # --- Full-profile enrichment ---------------------------------------------------
 # Fetch the real page for the top N candidates concurrently so the LLM scores a
 # full profile (experience, tenure, skills, salary, city) instead of a one-line
-# snippet from the search index.
-ENRICH_TOP_N = 10
-ENRICH_TIMEOUT = 5
+# snippet from the search index. All fetches run at once with a fast per-page cap,
+# so enrichment finishes in ~3s total regardless of N.
+ENRICH_TOP_N = 12
+ENRICH_TIMEOUT = 3
 MAX_PROFILE_CHARS = 1500
 # Boilerplate tags dropped before extracting readable resume text.
 _STRIP_TAGS = ("script", "style", "noscript", "svg", "header", "footer", "nav")
@@ -79,7 +81,7 @@ def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
 async def _fetch_profile_text(
     session: aiohttp.ClientSession, url: str
 ) -> Optional[str]:
-    """Fetch one resume page and return its clean text (5s cap, browser UA)."""
+    """Fetch one resume page and return its clean text (3s cap, browser UA)."""
     try:
         async with session.get(
             url, timeout=aiohttp.ClientTimeout(total=ENRICH_TIMEOUT)

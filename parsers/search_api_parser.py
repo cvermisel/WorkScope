@@ -4,7 +4,12 @@ Boards such as Avito, Rabota.ru, SuperJob and Zarplata.ru aggressively block
 cloud server IPs, so instead of scraping them directly we query a search index:
   1. Serper.dev (``SERPER_API_KEY``) when configured — three plain Google queries
      run concurrently so all complete in ~1.5s;
-  2. the public DuckDuckGo HTML endpoint as a resilient fallback.
+  2. the public DuckDuckGo HTML endpoint, used only when Serper is unavailable or
+     returned nothing.
+
+No individual profile page is fetched here: the aggregator enriches the top
+profiles concurrently, so this parser returns its deduplicated results as soon
+as the concurrent search requests finish.
 
 The three Serper queries use plain natural-language keywords — no ``site:`` or
 ``/`` operators, which Serper rejects on free accounts ("Query pattern not
@@ -98,16 +103,21 @@ def _is_relevant(url: str) -> bool:
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
-    """Query HH / Avito / Rabota / SuperJob / Zarplata resumes via search index."""
-    results: list[dict[str, Any]] = []
+    """Query HH / Avito / Rabota / SuperJob / Zarplata resumes via search index.
 
+    With Serper configured the deduplicated organic results are returned as soon
+    as the three concurrent API calls finish (~1.5s total). The aggregator already
+    enriches the top profiles concurrently, so fetching individual pages here
+    would only duplicate that work and push this source past its per-source
+    timeout. The DuckDuckGo HTML fallback runs only when Serper is unavailable or
+    returned nothing.
+    """
     if SERPER_API_KEY:
-        results.extend(await _serper_search(filters, limit))
+        serper_results = await _serper_search(filters, limit)
+        if serper_results:
+            return serper_results[:limit]
 
-    if len(results) < limit:
-        results.extend(await _public_search(filters, limit - len(results)))
-
-    return results[:limit]
+    return (await _public_search(filters, limit))[:limit]
 
 
 async def _serper_query(
