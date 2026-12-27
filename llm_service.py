@@ -1,8 +1,9 @@
 """LLM service.
 
 Wraps an OpenAI-compatible chat completion API (AsyncOpenAI) to score and rank
-raw resumes, keeping only genuinely relevant candidates (exact matches and
-same-industry universal workers) and dropping everything unrelated.
+raw resumes, keeping only genuinely relevant candidates — exact matches,
+same-trade job-title synonyms (full matches) and same-industry universal
+workers — and dropping everything unrelated.
 
 All requests use JSON mode and defensive parsing (incl. markdown code-fence
 stripping) so a malformed model response can never crash the bot.
@@ -20,7 +21,6 @@ from config import (
     LLM_BASE_URL,
     LLM_MODEL,
     MAX_CANDIDATES,
-    MIN_CANDIDATE_SCORE,
     PARTIAL_CANDIDATE_SCORE,
 )
 
@@ -46,13 +46,18 @@ _SCORE_SYSTEM_PROMPT = (
     "EXACT MATCH RULE: a genuine match for the requested role in the target city scores 7-10, "
     "based on the enriched profile — solid relevant experience, stable tenure (no endless short "
     "stints) and a salary that fits the budget push the score to the top of that range. "
-    "RELEVANCE RULE: judge relevance semantically, not by substring. Direct synonyms of the exact "
-    "role score 7-10. Genuine universal workers from the SAME industry a business could still hire "
-    "and train score 5-6 and MUST include the exact note \"Универсальный профиль в смежной сфере\" "
-    "in one of their pros (for \"бариста\": \"бармен\", \"официант\", \"продавец-кассир\", "
-    "\"пекарь\", \"сотрудник кофейни/общепита\"; for \"слесарь\": \"монтажник\", \"механик\"). "
-    "Professions from UNRELATED industries (e.g. driver, accountant, call-centre operator, "
-    "автомеханик or кладовщик for a barista role) MUST get a score of 1 and are NEVER shown. "
+    "RELEVANCE RULE: judge relevance semantically, not by substring. Natural job-title synonyms in "
+    "the SAME trade are FULL valid matches and score 7-9 (e.g. \"автомеханик\" for \"автослесарь\", "
+    "\"бармен\" or \"сотрудник кофейни\" for \"бариста\", \"монтажник\" for \"слесарь\") — never "
+    "treat them as partial matches. Broader universal workers from the same industry a business "
+    "could still hire and train score 5-6 and MUST include the exact note "
+    "\"Универсальный профиль в смежной сфере\" in one of their pros. Professions from UNRELATED "
+    "industries (e.g. driver, accountant, call-centre operator or кладовщик for a barista role) "
+    "MUST get a score of 1 and are NEVER shown. "
+    "EXPERIENCE RULE: the filters field \"experience_required\" tells you whether experience is "
+    "mandatory. When it is true, candidates with verified relevant experience rank higher (8-10) "
+    "and missing experience is noted as a risk; when it is false, score candidates fairly (7-9) "
+    "without penalising a lack of tenure. "
     "GRADE RULE: for line/operational staff (e.g. \"бариста\", \"продавец-кассир\", \"слесарь\", "
     "\"курьер\") strictly exclude overqualified management and executive profiles such as "
     "\"директор ресторана\", \"управляющий\" or \"руководитель отдела\" — give them a score of 1, "
@@ -254,7 +259,7 @@ def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _build_card(
-    resume: dict[str, Any], item: dict[str, Any], score: int, partial: bool
+    resume: dict[str, Any], item: dict[str, Any], score: int
 ) -> dict[str, Any]:
     """Assemble a candidate card from a resume and its LLM evaluation."""
     return {
@@ -268,7 +273,6 @@ def _build_card(
         "question": str(item.get("question") or "").strip(),
         "resume_url": resume.get("resume_url"),
         "source": resume.get("source"),
-        "partial": partial,
     }
 
 
@@ -281,16 +285,17 @@ async def score_resumes(
     All fetched resumes (up to MAX_SCORED_RESUMES) are passed straight to the LLM
     so it can judge semantic relevance itself (e.g. "сотрудник кофейни" or
     "бармен" for "Бариста") instead of a brittle substring pre-filter. Only
-    genuinely relevant candidates are kept: exact matches (7-10) and same-industry
-    universal workers (5-6); everything the model scores below
+    genuinely relevant candidates are kept: exact matches and same-trade
+    synonyms (7-10) and same-industry universal workers (5-6); everything the
+    model scores below
     PARTIAL_CANDIDATE_SCORE — notably the score-1 unrelated professions — is
     dropped, and no raw fallback ever forces unrelated profiles into the output.
     When the requested role is line/operational staff, grade protection
     additionally drops overqualified manager/executive profiles even if the model
     scored them highly. The best up to MAX_CANDIDATES (7) are returned across all
-    five boards with honest scores, factual pros/risks and one interview question; scores below
-    MIN_CANDIDATE_SCORE are flagged as partial matches. Every card keeps its real
-    URL.
+    five boards with honest scores, factual pros/risks and one interview question.
+    Every card keeps its real URL and is presented cleanly — same-trade synonyms
+    are full valid matches, never labelled as partial.
     """
     if not raw_resumes:
         return []
@@ -341,9 +346,7 @@ async def score_resumes(
         # the candidate is dropped rather than shown to the business owner.
         if score < PARTIAL_CANDIDATE_SCORE:
             continue
-        accepted.append(
-            _build_card(resume, item, score, partial=score < MIN_CANDIDATE_SCORE)
-        )
+        accepted.append(_build_card(resume, item, score))
 
     accepted.sort(key=lambda c: c["score"], reverse=True)
     return accepted[:MAX_CANDIDATES]
