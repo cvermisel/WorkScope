@@ -53,7 +53,7 @@ DEFAULT_FREE_SEARCHES: int = 2
 SUBSCRIPTION_PRICE_RUB: int = 199
 # Generous anti-abuse cap for active Pro subscribers, reset daily at 00:00 UTC.
 DAILY_SEARCH_LIMIT: int = 45
-MIN_CANDIDATE_SCORE: int = 7
+# Candidates below this score are unrelated and never shown (incl. score-1).
 PARTIAL_CANDIDATE_SCORE: int = 5
 # Up to 7 best candidates (5-10/10) are returned across all five boards.
 MAX_CANDIDATES: int = 7

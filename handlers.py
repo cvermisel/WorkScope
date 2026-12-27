@@ -36,26 +36,22 @@ class SearchStates(StatesGroup):
 
     waiting_city = State()
     waiting_role = State()
+    waiting_experience = State()
     waiting_salary = State()
-    waiting_requirements = State()
 
 
 CITY_QUESTION = (
-    "📍 Шаг 1/4. Напишите город поиска "
-    "(например: Иркутск, Москва, Краснодар):"
+    "📍 Шаг 1/4. В каком городе ищем сотрудника? "
+    "(например: Красноярск, Иркутск, Москва)"
 )
 ROLE_QUESTION = (
-    "💼 Шаг 2/4. Напишите должность или специальность "
-    "(например: бариста, слесарь, автомеханик, бухгалтер):"
+    "💼 Шаг 2/4. Кого ищем? Напишите должность "
+    "(например: Автослесарь, Бариста, Бухгалтер)"
 )
+EXPERIENCE_QUESTION = "📊 Шаг 3/4. Опыт работы кандидату обязателен?"
 SALARY_QUESTION = (
-    "💰 Шаг 3/4. Укажите максимальный бюджет по зарплате в рублях "
-    "(например: 65000) или нажмите «⏭ Пропустить»:"
-)
-REQUIREMENTS_QUESTION = (
-    "📋 Шаг 4/4. Укажите конкретные требования к опыту или стоп-факторы "
-    "(например: опыт от 1 года, без смены работы каждые 2 месяца) "
-    "или нажмите «⏭ Пропустить»:"
+    "💰 Шаг 4/4. Укажите максимальный бюджет по зарплате в месяц "
+    "(точная цифра в рублях, например: 70000, или нажмите Пропустить):"
 )
 
 
@@ -132,7 +128,7 @@ def cancel_keyboard() -> InlineKeyboardMarkup:
 
 
 def salary_keyboard() -> InlineKeyboardMarkup:
-    """Step 3 keyboard: skip the optional salary budget or cancel."""
+    """Step 4 keyboard: skip the optional salary budget or cancel."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="⏭ Пропустить", callback_data="skip_salary")],
@@ -141,17 +137,20 @@ def salary_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def requirements_keyboard() -> InlineKeyboardMarkup:
-    """Step 4 keyboard: skip-to-search plus 'Cancel'."""
+def experience_keyboard() -> InlineKeyboardMarkup:
+    """Step 3 keyboard: is work experience mandatory for the candidate?"""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⏭ Пропустить и запустить поиск",
-                    callback_data="skip_requirements",
+                    text="✅ Да, нужен опыт", callback_data="exp_required:yes"
                 )
             ],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="main_menu")],
+            [
+                InlineKeyboardButton(
+                    text="🟢 Нет, можно без опыта", callback_data="exp_required:no"
+                )
+            ],
         ]
     )
 
@@ -235,23 +234,22 @@ def _build_filters(
     city: Optional[str],
     role: Optional[str],
     salary_max: Optional[int],
-    requirements: Optional[str],
+    experience_required: bool,
 ) -> dict[str, Any]:
     """Assemble canonical search filters from the 4-step form answers."""
     city = (city or "").strip()
     role = (role or "").strip()
-    requirements = (requirements or "").strip()
 
     keywords = [role] if role else []
-    must_have = [requirements] if requirements else []
-    raw_text = ", ".join(part for part in (city, role, requirements) if part)
+    raw_text = ", ".join(part for part in (city, role) if part)
 
     return {
         "city": city or None,
         "keywords": keywords,
         "keywords_list": keywords,
         "salary_max": salary_max,
-        "must_have": must_have,
+        "experience_required": bool(experience_required),
+        "must_have": [],
         "red_flags": [],
         "raw_text": raw_text,
     }
@@ -302,7 +300,9 @@ async def cb_search_start(callback: CallbackQuery, state: FSMContext) -> None:
         return
 
     await state.set_state(SearchStates.waiting_city)
-    await state.update_data(city=None, role=None, salary_max=None, requirements=None)
+    await state.update_data(
+        city=None, role=None, experience_required=None, salary_max=None
+    )
     await callback.message.answer(CITY_QUESTION, reply_markup=cancel_keyboard())
     await callback.answer()
 
@@ -339,7 +339,7 @@ async def step_city_non_text(message: Message) -> None:
 
 @router.message(SearchStates.waiting_role, F.text)
 async def step_role_text(message: Message, state: FSMContext) -> None:
-    """Step 2 answered with a role; move on to the salary budget."""
+    """Step 2 answered with a role; move on to the experience question."""
     role = (message.text or "").strip()
     if not role:
         await message.answer(
@@ -348,8 +348,8 @@ async def step_role_text(message: Message, state: FSMContext) -> None:
         )
         return
     await state.update_data(role=role)
-    await state.set_state(SearchStates.waiting_salary)
-    await message.answer(SALARY_QUESTION, reply_markup=salary_keyboard())
+    await state.set_state(SearchStates.waiting_experience)
+    await message.answer(EXPERIENCE_QUESTION, reply_markup=experience_keyboard())
 
 
 @router.message(SearchStates.waiting_role, ~F.text)
@@ -361,76 +361,67 @@ async def step_role_non_text(message: Message) -> None:
     )
 
 
-# --- Step 3: salary ------------------------------------------------------------
+# --- Step 3: experience --------------------------------------------------------
+
+
+@router.callback_query(F.data.startswith("exp_required:"))
+async def cb_experience(callback: CallbackQuery, state: FSMContext) -> None:
+    """Step 3 answered with a button; move on to the salary budget."""
+    experience_required = callback.data.split(":", 1)[1] == "yes"
+    await state.update_data(experience_required=experience_required)
+    await state.set_state(SearchStates.waiting_salary)
+    await _show_step(callback, SALARY_QUESTION, salary_keyboard())
+    await callback.answer()
+
+
+@router.message(SearchStates.waiting_experience)
+async def step_experience_text(message: Message) -> None:
+    """Nudge the user to answer step 3 with one of the buttons."""
+    await message.answer(
+        "Пожалуйста, выберите вариант кнопкой ниже:",
+        reply_markup=experience_keyboard(),
+    )
+
+
+# --- Step 4: salary ------------------------------------------------------------
 
 
 @router.callback_query(F.data == "skip_salary")
 async def cb_skip_salary(callback: CallbackQuery, state: FSMContext) -> None:
-    """Step 3 skipped (no budget limit); move on to the requirements."""
-    await state.update_data(salary_max=None)
-    await state.set_state(SearchStates.waiting_requirements)
-    await _show_step(callback, REQUIREMENTS_QUESTION, requirements_keyboard())
-    await callback.answer()
-
-
-@router.message(SearchStates.waiting_salary, F.text)
-async def step_salary_text(message: Message, state: FSMContext) -> None:
-    """Step 3 answered with a budget; move on to the requirements."""
-    salary_max = _parse_salary(message.text or "")
-    await state.update_data(salary_max=salary_max)
-    await state.set_state(SearchStates.waiting_requirements)
-    await message.answer(REQUIREMENTS_QUESTION, reply_markup=requirements_keyboard())
-
-
-@router.message(SearchStates.waiting_salary, ~F.text)
-async def step_salary_non_text(message: Message) -> None:
-    """Nudge the user when step 3 receives something other than text."""
-    await message.answer(
-        "Пожалуйста, введите сумму числом или нажмите «⏭ Пропустить».",
-        reply_markup=salary_keyboard(),
-    )
-
-
-# --- Step 4: requirements ------------------------------------------------------
-
-
-@router.callback_query(F.data == "skip_requirements")
-async def cb_skip_requirements(callback: CallbackQuery, state: FSMContext) -> None:
-    """Step 4 skipped: run the search with the collected form data."""
+    """Step 4 skipped (no budget limit): run the search."""
     data = await state.get_data()
     await state.clear()
     filters = _build_filters(
         data.get("city"),
         data.get("role"),
-        data.get("salary_max"),
         None,
+        data.get("experience_required", False),
     )
     await callback.answer()
     await _run_search(callback.message, callback.from_user.id, filters)
 
 
-@router.message(SearchStates.waiting_requirements, F.text)
-async def step_requirements_text(message: Message, state: FSMContext) -> None:
-    """Step 4 answered with requirements; run the search."""
-    requirements = (message.text or "").strip() or None
+@router.message(SearchStates.waiting_salary, F.text)
+async def step_salary_text(message: Message, state: FSMContext) -> None:
+    """Step 4 answered with a budget; run the search."""
+    salary_max = _parse_salary(message.text or "")
     data = await state.get_data()
     await state.clear()
     filters = _build_filters(
         data.get("city"),
         data.get("role"),
-        data.get("salary_max"),
-        requirements,
+        salary_max,
+        data.get("experience_required", False),
     )
     await _run_search(message, message.from_user.id, filters)
 
 
-@router.message(SearchStates.waiting_requirements, ~F.text)
-async def step_requirements_non_text(message: Message) -> None:
+@router.message(SearchStates.waiting_salary, ~F.text)
+async def step_salary_non_text(message: Message) -> None:
     """Nudge the user when step 4 receives something other than text."""
     await message.answer(
-        "Пожалуйста, опишите требования текстом или нажмите "
-        "«⏭ Пропустить и запустить поиск».",
-        reply_markup=requirements_keyboard(),
+        "Пожалуйста, введите сумму числом или нажмите «⏭ Пропустить».",
+        reply_markup=salary_keyboard(),
     )
 
 
@@ -522,20 +513,11 @@ async def _run_search(
 
     shown = result.candidates[:MAX_CANDIDATES]
     sources_text = escape(", ".join(result.sources)) if result.sources else "—"
-    has_partial = any(candidate.get("partial") for candidate in shown)
 
-    if has_partial:
-        header = (
-            f"🔎 <b>Нашли {len(shown)} близких кандидатов</b> "
-            f"(источники: {sources_text}):\n\n"
-            "<i>Точных совпадений не нашлось — показываем ближайшие варианты, "
-            "они помечены «⚠️ Частичное совпадение».</i>"
-        )
-    else:
-        header = (
-            f"✅ Нашли <b>{len(shown)}</b> сильных кандидатов "
-            f"(источники: {sources_text}):"
-        )
+    header = (
+        f"✅ Нашли <b>{len(shown)}</b> подходящих кандидатов "
+        f"(источники: {sources_text}):"
+    )
     await message.answer(header)
     for index, candidate in enumerate(shown, start=1):
         await _send_candidate_card(message, index, candidate)
@@ -562,15 +544,9 @@ async def _send_candidate_card(
     lines = [
         f"👤 <b>{index}. {name}</b>{age_text}",
         f"{badge} · ⭐ <b>Оценка: {score}/10</b>",
+        "",
+        f"💼 <b>Опыт:</b> {experience}",
     ]
-    if candidate.get("partial"):
-        lines.append("⚠️ <b>Частичное совпадение</b>")
-    lines.extend(
-        [
-            "",
-            f"💼 <b>Опыт:</b> {experience}",
-        ]
-    )
 
     pros = candidate.get("pros") or []
     if pros:
