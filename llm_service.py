@@ -287,8 +287,8 @@ async def score_resumes(
     dropped, and no raw fallback ever forces unrelated profiles into the output.
     When the requested role is line/operational staff, grade protection
     additionally drops overqualified manager/executive profiles even if the model
-    scored them highly. The best up to MAX_CANDIDATES are returned with honest
-    scores, factual pros/risks and one interview question; scores below
+    scored them highly. The best up to MAX_CANDIDATES (7) are returned across all
+    five boards with honest scores, factual pros/risks and one interview question; scores below
     MIN_CANDIDATE_SCORE are flagged as partial matches. Every card keeps its real
     URL.
     """

@@ -55,5 +55,6 @@ SUBSCRIPTION_PRICE_RUB: int = 199
 DAILY_SEARCH_LIMIT: int = 45
 MIN_CANDIDATE_SCORE: int = 7
 PARTIAL_CANDIDATE_SCORE: int = 5
-MAX_CANDIDATES: int = 5
+# Up to 7 best candidates (5-10/10) are returned across all five boards.
+MAX_CANDIDATES: int = 7
 MAX_RAW_RESUMES: int = 25

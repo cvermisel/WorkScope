@@ -2,17 +2,18 @@
 
 Boards such as Avito, Rabota.ru, SuperJob and Zarplata.ru aggressively block
 cloud server IPs, so instead of scraping them directly we query a search index:
-  1. Serper.dev (``SERPER_API_KEY``) when configured — two plain Google queries
-     run concurrently so both complete in ~1.5s;
+  1. Serper.dev (``SERPER_API_KEY``) when configured — three plain Google queries
+     run concurrently so all complete in ~1.5s;
   2. the public DuckDuckGo HTML endpoint as a resilient fallback.
 
-The Serper request is kept in the clean, standard API format (``X-API-KEY`` +
-``Content-Type`` headers, a JSON body with only ``q``/``gl``/``hl``/``num``);
-any non-200 response body is logged verbatim so the exact reason for a 400/403
-is immediately visible in the production logs. The queries are plain Google
-searches with no ``inurl:`` operator (Serper rejects it with ``HTTP 400``).
-Only real, direct candidate resume links are returned — employer vacancy pages
-are filtered out.
+The three Serper queries cover all five supported boards and use the city's
+regional address (``irkutsk.hh.ru``, ``avito.ru/irkutsk``) so results are not
+limited to Moscow. The request is kept in the clean, standard API format
+(``X-API-KEY`` + ``Content-Type`` headers, a JSON body with only
+``q``/``gl``/``hl``/``num``); any non-200 response body is logged verbatim so
+the exact reason for a 400/403 is immediately visible in the production logs.
+Only candidate profiles are kept — obvious employer vacancy pages are filtered
+out.
 """
 
 import asyncio
@@ -32,23 +33,51 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Two plain Google queries (no ``inurl:`` — Serper rejects it with HTTP 400),
-# run concurrently. The value is the ``num`` (max results) for that query.
-SERPER_QUERIES: list[tuple[str, int]] = [
-    ("site:hh.ru {role} {city} зарплатные ожидания", 15),
-    (
-        "(site:avito.ru OR site:superjob.ru OR site:rabota.ru OR site:zarplata.ru) "
-        "{role} {city} опыт работы",
-        15,
-    ),
-]
+# Every Serper query asks for up to 15 results.
+SERPER_NUM = 15
 
-# Candidate resume path markers — anything without one is not a resume page.
-_RESUME_PATH_MARKERS = ("/resume/", "/rezume/", "/cv/")
-# Employer vacancy path markers — always dropped so only candidates are shown.
-_VACANCY_PATH_MARKERS = ("/vacancy/", "/vakansii/", "/vacancies/")
-# Root domains whose regional subdomains host candidate resumes.
+# Root domains of the five supported job boards (regional subdomains included).
 _BOARD_ROOTS = ("hh.ru", "avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+# Obvious employer vacancy paths — always dropped so only candidates are shown.
+_VACANCY_PATH_MARKERS = ("/vacancy/", "/vakansii/")
+
+# Cyrillic city name -> Latin subdomain slug for the major cities the bot covers.
+_CITY_SLUGS = {
+    "москва": "moskva",
+    "санкт-петербург": "sankt-peterburg",
+    "спб": "sankt-peterburg",
+    "питер": "sankt-peterburg",
+    "новосибирск": "novosibirsk",
+    "екатеринбург": "ekaterinburg",
+    "казань": "kazan",
+    "нижний новгород": "nizhniy-novgorod",
+    "челябинск": "chelyabinsk",
+    "самара": "samara",
+    "омск": "omsk",
+    "ростов-на-дону": "rostov-na-donu",
+    "уфа": "ufa",
+    "красноярск": "krasnoyarsk",
+    "воронеж": "voronezh",
+    "пермь": "perm",
+    "волгоград": "volgograd",
+    "краснодар": "krasnodar",
+    "иркутск": "irkutsk",
+    "владивосток": "vladivostok",
+    "сочи": "sochi",
+    "калининград": "kaliningrad",
+    "хабаровск": "khabarovsk",
+    "томск": "tomsk",
+    "тюмень": "tyumen",
+}
+
+# Standard Cyrillic -> Latin transliteration, used for any city not in the map.
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
 
 
 def _role_text(filters: dict[str, Any]) -> str:
@@ -59,12 +88,45 @@ def _role_text(filters: dict[str, Any]) -> str:
     return keywords.strip()
 
 
-def _build_query(template: str, filters: dict[str, Any]) -> str:
-    """Fill a query template with the role and city, collapsing blank slots."""
-    query = template.format(
-        role=_role_text(filters), city=str(filters.get("city") or "").strip()
-    )
-    return re.sub(r"\s+", " ", query).strip()
+def _city_slug(city: str) -> str:
+    """Return the Latin subdomain slug for a Russian city name.
+
+    Curated major cities use an exact slug; every other city falls back to a
+    standard Cyrillic-to-Latin transliteration so regional subdomains still work.
+    """
+    key = re.sub(r"\s+", " ", str(city or "").strip().lower()).replace("ё", "е")
+    if key in _CITY_SLUGS:
+        return _CITY_SLUGS[key]
+    slug = "".join(_TRANSLIT.get(ch, ch) for ch in key)
+    slug = re.sub(r"[^a-z0-9]+", "-", slug)
+    return slug.strip("-")
+
+
+def _hh_domain(city: str, slug: str) -> str:
+    """Return the HH subdomain for a city (``hh.ru`` for Moscow / unknown)."""
+    if not slug or slug == "moskva":
+        return "hh.ru"
+    return f"{slug}.hh.ru"
+
+
+def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
+    """Build the three concurrent Serper queries covering all five boards.
+
+    Query 1 targets HH (regional subdomain), query 2 targets Avito's city
+    section and query 3 targets SuperJob + Rabota.ru + Zarplata.ru together.
+    Each entry is ``(query, num)``.
+    """
+    role = _role_text(filters)
+    city = str(filters.get("city") or "").strip()
+    slug = _city_slug(city)
+    hh = _hh_domain(city, slug)
+    avito = f"site:avito.ru/{slug} {role} резюме" if slug else f"site:avito.ru {role} резюме"
+    raw = [
+        f"site:{hh}/resume {role}",
+        avito,
+        f"(site:superjob.ru OR site:rabota.ru OR site:zarplata.ru) {role} {city} резюме",
+    ]
+    return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
 
 
 def _host_matches(host: str, root: str) -> bool:
@@ -77,21 +139,18 @@ def _host_matches(host: str, root: str) -> bool:
 
 
 def _is_relevant(url: str) -> bool:
-    """Keep only candidate resume links, never employer vacancies.
+    """Accept candidate profiles from the five boards, never employer vacancies.
 
-    A URL qualifies only when its host is one of the supported boards (or a
-    regional subdomain such as ``irkutsk.hh.ru``) AND its path is a resume page
-    (``/resume/``, ``/rezume/`` or ``/cv/``). Any vacancy path is rejected so the
-    business owner only ever sees candidates.
+    A URL qualifies when its host is one of the supported boards (or a regional
+    subdomain such as ``irkutsk.hh.ru``) and its path is not an obvious vacancy
+    page (``/vacancy/`` or ``/vakansii/``).
     """
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
     path = parsed.path.lower()
     if not any(_host_matches(host, root) for root in _BOARD_ROOTS):
         return False
-    if any(marker in path for marker in _VACANCY_PATH_MARKERS):
-        return False
-    return any(marker in path for marker in _RESUME_PATH_MARKERS)
+    return not any(marker in path for marker in _VACANCY_PATH_MARKERS)
 
 
 async def search_resumes(
@@ -145,13 +204,13 @@ async def _serper_query(
 async def _serper_search(
     filters: dict[str, Any], limit: int
 ) -> list[dict[str, Any]]:
-    """Query the Serper.dev Google index with both queries concurrently.
+    """Query the Serper.dev Google index with all three queries concurrently.
 
-    Running the two plain queries through ``asyncio.gather`` keeps the whole
+    Running the three plain queries through ``asyncio.gather`` keeps the whole
     source at roughly one request's latency (~1.5s) instead of the sequential
     sum that previously tripped the per-source timeout.
     """
-    queries = [(_build_query(template, filters), num) for template, num in SERPER_QUERIES]
+    queries = build_queries(filters)
 
     session = common.new_session()
     try:
@@ -198,7 +257,7 @@ async def _public_search(
     if limit <= 0:
         return []
 
-    queries = [_build_query(template, filters) for template, _num in SERPER_QUERIES]
+    queries = [query for query, _num in build_queries(filters)]
 
     session = common.new_session()
     try:
