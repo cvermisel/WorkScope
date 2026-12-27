@@ -88,7 +88,18 @@ _JSON_FORMAT_INSTRUCTION = (
 )
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
-MAX_SCORED_RESUMES = 25
+# Kept small so a single prompt (12 candidates at ~350 chars each) uses only
+# ~2,500 tokens — roughly 3x below Groq's 8,000 token-per-minute free-tier cap.
+MAX_SCORED_RESUMES = 12
+
+# Per-candidate resume text cap. Guards against index snippets and cached full
+# text that are longer than the enrichment cap, keeping the prompt compact.
+MAX_RESUME_TEXT_CHARS = 350
+
+# High-throughput Groq free model used automatically when the primary model
+# rejects a request with HTTP 413 (payload too large) or 429 (token-per-minute
+# limit under concurrent users).
+FALLBACK_MODEL = "llama-3.1-8b-instant"
 
 # --- Grade protection ----------------------------------------------------------
 # Line/operational roles where hiring managers do not want overqualified staff.
@@ -206,42 +217,103 @@ def _extract_content(response: Any) -> str:
         return ""
 
 
-async def _chat_json(system_prompt: str, user_content: str, temperature: float) -> str:
-    """Call the chat API in JSON mode, transparently retrying without it.
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """True when the provider rejected the request with HTTP 413 or 429."""
+    return getattr(exc, "status_code", None) in (413, 429)
 
-    Some OpenAI-compatible providers (e.g. GitHub Models) reject
-    ``response_format={"type": "json_object"}``. On such an API error we retry
-    the exact same call without ``response_format``, relying on the explicit
-    JSON instruction appended to the system prompt. Returns the raw content.
+
+async def _create_completion(
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    *,
+    json_mode: bool,
+) -> str:
+    """Run one chat completion call and return the assistant content string."""
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "messages": messages,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    response = await _client.chat.completions.create(**kwargs)
+    return _extract_content(response)
+
+
+async def _chat_with_fallback(
+    messages: list[dict[str, str]], temperature: float, original: BaseException
+) -> str:
+    """Retry the same request on FALLBACK_MODEL after a 413/429 on the primary."""
+    logger.warning(
+        "Primary model '%s' hit HTTP %s; retrying on fallback model '%s'.",
+        LLM_MODEL,
+        getattr(original, "status_code", "?"),
+        FALLBACK_MODEL,
+    )
+    try:
+        return await _create_completion(
+            FALLBACK_MODEL, messages, temperature, json_mode=True
+        )
+    except Exception as exc:  # noqa: BLE001 - fallback may also reject JSON mode
+        logger.warning(
+            "Fallback JSON-mode request failed (%s); retrying without response_format.",
+            exc,
+        )
+    return await _create_completion(
+        FALLBACK_MODEL, messages, temperature, json_mode=False
+    )
+
+
+async def _chat_json(system_prompt: str, user_content: str, temperature: float) -> str:
+    """Call the chat API in JSON mode, degrading gracefully.
+
+    Order of attempts:
+      1. the primary model (``LLM_MODEL``) with ``response_format`` JSON mode;
+      2. on a JSON-mode rejection, the primary model without ``response_format``
+         (some OpenAI-compatible providers, e.g. GitHub Models, reject it);
+      3. on HTTP 413 (payload too large) or 429 (token-per-minute limit under
+         concurrent users), the exact same request is immediately retried on
+         ``FALLBACK_MODEL`` (Groq's high-throughput free model) before failing.
     """
     messages = [
         {"role": "system", "content": system_prompt + _JSON_FORMAT_INSTRUCTION},
         {"role": "user", "content": user_content},
     ]
+
     try:
-        response = await _client.chat.completions.create(
-            model=LLM_MODEL,
-            response_format={"type": "json_object"},
-            temperature=temperature,
-            messages=messages,
+        return await _create_completion(
+            LLM_MODEL, messages, temperature, json_mode=True
         )
-        return _extract_content(response)
     except Exception as exc:  # noqa: BLE001 - provider may not support JSON mode
+        if _is_rate_limit_error(exc):
+            return await _chat_with_fallback(messages, temperature, exc)
         logger.warning(
             "JSON-mode request failed (%s); retrying without response_format.", exc
         )
-        response = await _client.chat.completions.create(
-            model=LLM_MODEL,
-            temperature=temperature,
-            messages=messages,
+
+    try:
+        return await _create_completion(
+            LLM_MODEL, messages, temperature, json_mode=False
         )
-        return _extract_content(response)
+    except Exception as exc:  # noqa: BLE001 - retry on the free model if throttled
+        if _is_rate_limit_error(exc):
+            return await _chat_with_fallback(messages, temperature, exc)
+        raise
 
 
 def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Reduce raw resumes to the fields the model actually needs."""
+    """Reduce raw resumes to the fields the model actually needs.
+
+    Each candidate's free text is capped at MAX_RESUME_TEXT_CHARS so the whole
+    prompt stays tiny and never trips the provider's payload / token-per-minute
+    limits.
+    """
     compact = []
     for resume in raw_resumes:
+        about = resume.get("about")
+        if isinstance(about, str):
+            about = about[:MAX_RESUME_TEXT_CHARS]
         compact.append(
             {
                 "id": str(resume.get("id")),
@@ -252,7 +324,7 @@ def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "salary": resume.get("salary"),
                 "experience_years": resume.get("experience_years"),
                 "skills": resume.get("skills"),
-                "about": resume.get("about"),
+                "about": about,
                 "source": resume.get("source"),
             }
         )

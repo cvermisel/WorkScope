@@ -37,9 +37,12 @@ MAX_RAW_PROFILES = MAX_RAW_RESUMES
 # full profile (experience, tenure, skills, salary, city) instead of a one-line
 # snippet from the search index. All fetches run at once with a fast per-page cap,
 # so enrichment finishes in ~3s total regardless of N.
-ENRICH_TOP_N = 12
+ENRICH_TOP_N = 10
 ENRICH_TIMEOUT = 3
-MAX_PROFILE_CHARS = 1500
+# Keep each enriched profile short: the LLM sees up to 12 candidates and the whole
+# prompt must stay well below Groq's free-tier token-per-minute limit, so a full
+# multi-thousand-character page dump would blow the budget (HTTP 413/429).
+MAX_PROFILE_CHARS = 350
 # Boilerplate tags dropped before extracting readable resume text.
 _STRIP_TAGS = ("script", "style", "noscript", "svg", "header", "footer", "nav")
 
@@ -57,7 +60,7 @@ class AggregationResult:
     """Outcome of a multi-source search.
 
     Attributes:
-        candidates: scored, ranked candidates ready for the UI (<= 5).
+        candidates: scored, ranked candidates ready for the UI (5-7).
         raw_count: number of unique real resumes collected across sources.
         relevant_count: number of resumes forwarded to the LLM for scoring.
         sources: source badges that returned at least one resume.
