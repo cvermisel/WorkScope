@@ -69,9 +69,18 @@ BOARD_BATCH_SCORE = 6
 # keeps 2025-2027 activity and drops 2015-2024 zombie resumes, and in 2027 it
 # keeps 2026-2028 without any code change.
 STALE_YEAR_LOOKBACK = 1
-# Activity/update markers on resume pages ("Был на сайте 12.05.2023",
-# "Была на сайте ...", "Обновлено 15.03.2024"). The keyword is paired with a
-# nearby 4-digit year to recover the latest activity date.
+# Activity/update markers on resume pages. hh.ru mixes regular spaces, non-breaking
+# spaces (\xa0 / &nbsp;) and sometimes no separator at all ("Обновлено19.08.2016"),
+# so whitespace is normalised before matching and the explicit date patterns below
+# capture the year directly — a non-breaking-space date is never mistaken for an
+# undated (always-fresh) profile.
+#   "Обновлено 19.08.2016" / "Обновлено\xa019.08.2016" -> 2016
+_UPDATED_DATE_RE = re.compile(
+    r"(обновлен[оа]?)\s*:?\s*\d{1,2}\.\d{1,2}\.(20\d{2})", re.IGNORECASE
+)
+#   "Был 2 июня 2020" / "Была на сайте 12.05.2023" -> year within ~40 chars
+_WAS_YEAR_RE = re.compile(r"(был[аи]?)\s+.{0,40}?(20\d{2})", re.IGNORECASE)
+# Generic fallback: any activity lead word paired with a nearby 4-digit year.
 _ACTIVITY_LEAD_RE = re.compile(r"\b(был[аи]?|обновлен[оа]?)\b", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 
@@ -200,22 +209,42 @@ def extract_experience_block(html: str) -> Optional[str]:
     return _experience_from_text(re.sub(r"\s+", " ", soup.get_text(" ")))
 
 
+def _normalise_activity_text(text: Any) -> str:
+    """Collapse whitespace and decode non-breaking spaces/entities.
+
+    hh.ru interleaves regular spaces, ``\\xa0`` and ``&nbsp;`` (sometimes with no
+    separator at all), so both the entity and the character are turned into a
+    plain space before any date matching.
+    """
+    return re.sub(
+        r"\s+", " ", str(text or "").replace("\xa0", " ").replace("&nbsp;", " ")
+    ).strip()
+
+
 def extract_activity(text: str) -> Optional[tuple[int, str]]:
     """Return ``(year, label)`` of the latest resume activity/update, if any.
 
-    Recognises resume-page markers ("Был на сайте 12.05.2023", "Была ... 2023",
-    "Обновлено 15.03.2024") by pairing the activity keyword with a nearby 4-digit
-    year, and returns the most recent (largest) year found. Returns None when no
-    date is present so undated profiles are never treated as stale.
+    Whitespace is normalised first (``\\xa0`` / ``&nbsp;`` -> space), then the
+    explicit ``Обновлено DD.MM.YYYY`` and generic ``Был(а) ... YYYY`` markers are
+    matched directly, so a non-breaking-space date like
+    ``"Обновлено\\xa019.08.2016"`` is still recognised as 2016 instead of being
+    treated as undated. Returns None only when no year can be found at all.
     """
     if not text:
         return None
+    normalized = _normalise_activity_text(text)
     found: list[tuple[int, str]] = []
-    for match in _ACTIVITY_LEAD_RE.finditer(text):
-        window = text[match.start(): match.start() + 48]
-        year_match = _YEAR_RE.search(window)
-        if year_match:
-            found.append((int(year_match.group(1)), match.group(1)))
+    for match in _UPDATED_DATE_RE.finditer(normalized):
+        found.append((int(match.group(2)), match.group(1)))
+    for match in _WAS_YEAR_RE.finditer(normalized):
+        found.append((int(match.group(2)), match.group(1)))
+    if not found:
+        # Fallback: any activity lead word paired with a nearby year.
+        for match in _ACTIVITY_LEAD_RE.finditer(normalized):
+            window = normalized[match.start(): match.start() + 48]
+            year_match = _YEAR_RE.search(window)
+            if year_match:
+                found.append((int(year_match.group(1)), match.group(1)))
     if not found:
         return None
     return max(found, key=lambda pair: pair[0])
