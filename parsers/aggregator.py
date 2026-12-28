@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -59,6 +60,24 @@ MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION = 3
 # Score given to a verified board listing kept as a fallback when a board blocks
 # HTML scraping (e.g. Avito) and only the filtered city+role listing URL exists.
 BOARD_BATCH_SCORE = 6
+
+# --- Recency / zombie-resume filtering ----------------------------------------
+# A resume whose last activity/update year is older than
+# ``current_year - STALE_YEAR_LOOKBACK`` is treated as a "zombie" and dropped.
+# The window is derived from the server clock (datetime.now(timezone.utc).year) so
+# the rule rolls forward automatically every year — in late 2026 / early 2027 it
+# keeps 2025-2027 activity and drops 2015-2024 zombie resumes, and in 2027 it
+# keeps 2026-2028 without any code change.
+STALE_YEAR_LOOKBACK = 1
+# Never let the stale filter shrink the shortlist below this many candidates; if
+# it would (e.g. a small town where every profile is old), the newest available
+# profiles are kept instead, with their update year noted in the summary.
+MIN_FRESH_CANDIDATES = 2
+# Activity/update markers on resume pages ("Был на сайте 12.05.2023",
+# "Была на сайте ...", "Обновлено 15.03.2024"). The keyword is paired with a
+# nearby 4-digit year to recover the latest activity date.
+_ACTIVITY_LEAD_RE = re.compile(r"\b(был[аи]?|обновлен[оа]?)\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b(20\d{2})\b")
 
 # --- Listing-page expansion ----------------------------------------------------
 # Many index hits are resume *listing/search* pages (e.g. hh.ru/search/resume,
@@ -136,13 +155,18 @@ class AggregationResult:
     trace: Optional[diagnostics.DiagnosticTrace] = None
 
 
-def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
-    """Extract clean, readable text from a resume page (bounded length)."""
+def extract_profile_text(html: str, limit: Optional[int] = MAX_PROFILE_CHARS) -> str:
+    """Extract clean, readable text from a resume page (bounded length).
+
+    Pass ``limit=None`` to get the FULL page text — used to scan the whole page
+    for markers such as "не ищет работу" and the activity date *before* the
+    350-char truncation, so nothing past the cut-off is ever missed.
+    """
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(_STRIP_TAGS):
         tag.decompose()
     text = re.sub(r"\s+", " ", soup.get_text(" ")).strip()
-    return text[:limit]
+    return text if limit is None else text[:limit]
 
 
 def _is_inactive(*texts: Any) -> bool:
@@ -180,6 +204,40 @@ def extract_experience_block(html: str) -> Optional[str]:
     return _experience_from_text(re.sub(r"\s+", " ", soup.get_text(" ")))
 
 
+def extract_activity(text: str) -> Optional[tuple[int, str]]:
+    """Return ``(year, label)`` of the latest resume activity/update, if any.
+
+    Recognises resume-page markers ("Был на сайте 12.05.2023", "Была ... 2023",
+    "Обновлено 15.03.2024") by pairing the activity keyword with a nearby 4-digit
+    year, and returns the most recent (largest) year found. Returns None when no
+    date is present so undated profiles are never treated as stale.
+    """
+    if not text:
+        return None
+    found: list[tuple[int, str]] = []
+    for match in _ACTIVITY_LEAD_RE.finditer(text):
+        window = text[match.start(): match.start() + 48]
+        year_match = _YEAR_RE.search(window)
+        if year_match:
+            found.append((int(year_match.group(1)), match.group(1)))
+    if not found:
+        return None
+    return max(found, key=lambda pair: pair[0])
+
+
+def _activity_token(activity: Optional[tuple[int, str]]) -> Optional[str]:
+    """Render an activity tuple as a compact summary token, e.g. 'Обновлено 2024'."""
+    if not activity:
+        return None
+    year, label = activity
+    return f"{label.capitalize()} {year}"
+
+
+def _is_stale(year: Optional[int], current_year: int) -> bool:
+    """True when a *known* activity year is older than the freshness window."""
+    return year is not None and year < current_year - STALE_YEAR_LOOKBACK
+
+
 def _build_summary(
     title: Optional[str],
     age: Optional[int],
@@ -187,11 +245,13 @@ def _build_summary(
     experience_block: Optional[str],
     body: Optional[str],
     limit: int = MAX_PROFILE_CHARS,
+    activity: Optional[str] = None,
 ) -> Optional[str]:
     """Build a candidate summary with Title/Age/Salary and the experience block first.
 
-    The extracted "Опыт работы" block is placed at the very top (right after the
-    title, age and salary) so a long page body can never truncate it away.
+    The extracted "Опыт работы" block is placed right after the title, age and
+    salary so a long page body can never truncate it away; the parsed
+    activity/update token (recency) follows it, still near the top of the summary.
     """
     head = []
     if title:
@@ -202,6 +262,8 @@ def _build_summary(
         head.append(f"{salary} ₽")
     if experience_block:
         head.append(str(experience_block).strip())
+    if activity:
+        head.append(str(activity).strip())
     prefix = ". ".join(part for part in head if part)
     rest = re.sub(r"\s+", " ", str(body or "")).strip()
     combined = f"{prefix}. {rest}".strip() if rest else prefix
@@ -375,6 +437,44 @@ def _prioritise_profiles(
     return individuals + others
 
 
+def _drop_stale(
+    candidates: list[dict[str, Any]], current_year: int
+) -> list[dict[str, Any]]:
+    """Drop zombie resumes with no activity for more than ``STALE_YEAR_LOOKBACK``.
+
+    A candidate whose (known) last activity/update year is older than
+    ``current_year - STALE_YEAR_LOOKBACK`` is removed so 2015-2024 zombie resumes
+    never reach the shortlist. As a safety net, if the surviving fresh set would be
+    smaller than ``MIN_FRESH_CANDIDATES`` (e.g. a small town where every profile is
+    old), the newest available profiles are kept instead, with their update year
+    surfaced in the summary. Profiles with no parsed date are never treated as
+    stale.
+    """
+    fresh = [
+        c for c in candidates if not _is_stale(c.get("last_active_year"), current_year)
+    ]
+    if len(fresh) >= MIN_FRESH_CANDIDATES:
+        return fresh
+
+    stale = sorted(
+        (c for c in candidates if _is_stale(c.get("last_active_year"), current_year)),
+        key=lambda c: int(c.get("last_active_year") or 0),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for candidate in (fresh + stale)[:MIN_FRESH_CANDIDATES]:
+        year = candidate.get("last_active_year")
+        about = str(candidate.get("about") or "")
+        if year and str(year) not in about:
+            note = f"Обновлено: {year}"
+            candidate = {
+                **candidate,
+                "about": f"{note}. {about}".strip(". ")[:MAX_PROFILE_CHARS],
+            }
+        kept.append(candidate)
+    return kept
+
+
 async def resolve_profiles(
     items: list[dict[str, Any]], filters: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -436,19 +536,25 @@ async def resolve_profiles(
             continue
 
         if is_individual_url(url):
-            body = extract_profile_text(page)
-            if _is_inactive(item.get("title"), item.get("about"), body):
+            # Scan the FULL page text (before the 350-char truncation) so a
+            # "не ищет работу" marker anywhere on the page drops the candidate,
+            # and the activity date is read even when it sits past char 350.
+            full_text = extract_profile_text(page, limit=None)
+            if _is_inactive(item.get("title"), item.get("about"), full_text):
                 # Inactive candidate ("не ищет работу") -> dropped before scoring.
                 if trace:
                     trace.warn("enrich", f"неактивный кандидат (не ищет работу): {url}")
                 continue
+            activity = extract_activity(full_text)
             summary = _build_summary(
                 item.get("title"),
                 item.get("age"),
                 item.get("salary"),
                 extract_experience_block(page),
-                body,
+                full_text,
+                activity=_activity_token(activity),
             )
+            item = {**item, "last_active_year": activity[0] if activity else None}
             if summary:
                 item = {**item, "about": summary}
             _add(item)
@@ -487,6 +593,17 @@ async def resolve_profiles(
     resolved = [
         c for c in resolved if not _is_inactive(c.get("title"), c.get("about"))
     ]
+    # Drop zombie resumes (latest activity older than current_year - lookback),
+    # using the server clock so the window rolls forward automatically each year.
+    current_year = datetime.now(timezone.utc).year
+    before_stale = len(resolved)
+    resolved = _drop_stale(resolved, current_year)
+    if trace and len(resolved) < before_stale:
+        trace.warn(
+            "enrich",
+            "отфильтрованы неактуальные резюме (нет активности с "
+            f"{current_year - STALE_YEAR_LOOKBACK} г.): {before_stale - len(resolved)}",
+        )
     ordered = _prioritise_profiles(resolved)
     logger.info(
         "Resolved %s candidates from %s fetched pages (%s individual, %s batch).",
