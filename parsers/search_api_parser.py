@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from bs4 import BeautifulSoup
 
+import diagnostics
 from config import SERPER_API_KEY
 from parsers import common
 
@@ -110,12 +111,17 @@ async def search_resumes(
     enriches the top profiles concurrently, so fetching individual pages here
     would only duplicate that work and push this source past its per-source
     timeout. The DuckDuckGo HTML fallback runs only when Serper is unavailable or
-    returned nothing.
+    returned nothing; both cases are recorded in the diagnostics trace.
     """
+    trace = diagnostics.get_trace()
     if SERPER_API_KEY:
         serper_results = await _serper_search(filters, limit)
         if serper_results:
             return serper_results[:limit]
+        if trace is not None:
+            trace.warn("serper", "Serper вернул 0 резюме, включаю DuckDuckGo fallback")
+    elif trace is not None:
+        trace.warn("serper", "SERPER_API_KEY не задан, использую DuckDuckGo fallback")
 
     return (await _public_search(filters, limit))[:limit]
 
@@ -145,6 +151,12 @@ async def _serper_query(
                 query,
                 body[:500],
             )
+            trace = diagnostics.get_trace()
+            if trace is not None:
+                trace.error(
+                    "serper",
+                    f"query={query!r} -> HTTP {resp.status}: {body[:200]}",
+                )
             raise RuntimeError(f"Serper HTTP {resp.status}")
     try:
         return json.loads(body)
@@ -175,12 +187,21 @@ async def _serper_search(
 
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
+    trace = diagnostics.get_trace()
     for (query, _num), payload in zip(queries, payloads):
         if isinstance(payload, BaseException):
-            # e.g. HTTP 400 from a malformed query — logged, never fatal.
+            # e.g. HTTP 400 from a malformed query — logged, never fatal, but the
+            # black-box report still shows this query so a partial Serper failure
+            # is never hidden by the queries that succeeded.
             logger.info("Serper query failed (%s): %s", query, payload)
+            if trace is not None:
+                trace.serper.append(
+                    {"query": query, "http": "ошибка", "organic": 0, "kept": 0}
+                )
             continue
-        for item in (payload or {}).get("organic", []):
+        organic = (payload or {}).get("organic", []) or []
+        kept_before = len(results)
+        for item in organic:
             url = item.get("link")
             if not url or url in seen or not _is_relevant(url):
                 continue
@@ -195,6 +216,15 @@ async def _serper_search(
             )
             if len(results) >= limit:
                 break
+        if trace is not None:
+            trace.serper.append(
+                {
+                    "query": query,
+                    "http": 200,
+                    "organic": len(organic),
+                    "kept": len(results) - kept_before,
+                }
+            )
         if len(results) >= limit:
             break
 
