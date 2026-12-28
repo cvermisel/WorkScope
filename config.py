@@ -55,6 +55,6 @@ SUBSCRIPTION_PRICE_RUB: int = 199
 DAILY_SEARCH_LIMIT: int = 45
 # Candidates below this score are unrelated and never shown (incl. score-1).
 PARTIAL_CANDIDATE_SCORE: int = 5
-# Up to 7 best candidates (5-10/10) are returned across all five boards.
-MAX_CANDIDATES: int = 7
+# Strict final shortlist: only the Top 4 best vetted candidates are returned.
+MAX_CANDIDATES: int = 4
 MAX_RAW_RESUMES: int = 25

@@ -103,6 +103,15 @@ class DiagnosticTrace:
         """True when the report should be sent (any issue or zero candidates)."""
         return bool(self.warnings or self.errors) or self.candidate_count == 0
 
+    @property
+    def should_auto_report(self) -> bool:
+        """True only for an automatic send: 0 candidates delivered AND a hard error.
+
+        The black-box report is otherwise strictly manual — the admin replays it
+        on demand with /diag — so routine warnings never spam the owner.
+        """
+        return self.candidate_count == 0 and bool(self.errors)
+
     def _filters_line(self) -> str:
         f = self.filters or {}
         city = f.get("city") or "—"

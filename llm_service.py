@@ -65,9 +65,25 @@ _SCORE_SYSTEM_PROMPT = (
     "even if their experience looks impressive. "
     "Only ever output candidates with a score of 5 or higher; never pad the list with unrelated "
     "profiles. If no candidate is genuinely relevant, return an empty \"candidates\" list. "
-    f"Whenever several matching resumes exist, return the best 3 to {MAX_CANDIDATES} candidates, "
-    "ordered from the strongest matches (8-10) down to reliable backup options (5-7), so the "
-    "hiring manager always gets a solid multi-candidate comparison list. "
+    "SELECTION RULE: act as a senior executive recruiter and select ONLY the "
+    f"{MAX_CANDIDATES} STRONGEST candidates out of the whole pool — a strict Top "
+    f"{MAX_CANDIDATES} shortlist, never more — ranked from strongest to weakest "
+    "(the top picks score 8-10). Apply these criteria in this priority order: "
+    "1) concrete hands-on skills and direct role match — rank candidates who list detailed "
+    "practical skills above those with only a bare job title; "
+    "2) length and stability of relevant experience — reward long, stable tenure and penalise "
+    "frequent 1-2 month job-hopping; "
+    "3) local residence in the requested city — strongly prefer candidates who already live in "
+    "the target city over those merely \"willing to relocate\"; "
+    "4) salary fit — when the employer specified a salary cap, prioritise candidates within "
+    "budget; when the salary filter is null/absent, ignore price completely and rank purely on "
+    "skills, tenure stability and local fit. "
+    "If fewer than the requested number of genuinely relevant candidates exist, return only "
+    "those you have (even a single one). "
+    "NEVER output a generic category or search-page card — any card whose title starts with "
+    "\"Подборка актуальных резюме\" or that points at a board listing/search URL — whenever "
+    "genuine individual candidate profiles are present: the hiring manager pays for vetted "
+    "people, not search links. "
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
@@ -90,13 +106,13 @@ _JSON_FORMAT_INSTRUCTION = (
 )
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
-# Kept small so a single prompt (12 candidates at ~350 chars each) uses only
+# Kept small so a single prompt (15 candidates at ~300 chars each) uses only
 # ~2,500 tokens — roughly 3x below Groq's 8,000 token-per-minute free-tier cap.
-MAX_SCORED_RESUMES = 12
+MAX_SCORED_RESUMES = 15
 
 # Per-candidate resume text cap. Guards against index snippets and cached full
 # text that are longer than the enrichment cap, keeping the prompt compact.
-MAX_RESUME_TEXT_CHARS = 350
+MAX_RESUME_TEXT_CHARS = 300
 
 # High-throughput Groq free model used automatically when the primary model
 # rejects a request with HTTP 413 (payload too large) or 429 (token-per-minute
@@ -425,12 +441,12 @@ async def score_resumes(
     dropped, and no raw fallback ever forces unrelated profiles into the output.
     When the requested role is line/operational staff, grade protection
     additionally drops overqualified manager/executive profiles even if the model
-    scored them highly. Whenever several matching resumes exist the best 3 to
-    MAX_CANDIDATES (7) are returned across all five boards — strongest matches
-    (8-10) first, then reliable backup options (5-7) — with honest scores, factual
-    pros/risks and one interview question. Every card keeps its real URL and is
-    presented cleanly: same-trade synonyms are full valid matches, never labelled
-    as partial.
+    scored them highly. The result is a strict Top MAX_CANDIDATES (4) shortlist
+    across all five boards — the strongest matches (8-10) first — with honest
+    scores, factual pros/risks and one interview question. Every card keeps its
+    real URL and is presented cleanly: same-trade synonyms are full valid matches,
+    never labelled as partial. Generic category/listing cards are excluded
+    whenever individual candidates exist.
     """
     if not raw_resumes:
         return []
@@ -483,13 +499,15 @@ async def score_resumes(
             continue
         accepted.append(_build_card(resume, item, score))
 
-    # Never return empty when verified board listings exist: force-include the
-    # board-batch entries (score 6) that could not be expanded (e.g. Avito blocks
-    # scraping), replacing any model card for the same id with the deterministic
-    # "Подборка актуальных резюме" card so the direct filtered URL is always shown.
+    # Generic category/listing cards ("Подборка актуальных резюме") are BANNED
+    # whenever vetted individual candidates survive: a paying business wants
+    # people, not search-page links. They are kept only as a last-resort verified
+    # backup (score 6) when no individual candidate was accepted at all, so the
+    # search never returns 0 results while real board listings exist.
     board_ids = {str(r.get("id")) for r in resumes if r.get("is_board_batch")}
-    if board_ids:
-        accepted = [c for c in accepted if str(c.get("id")) not in board_ids]
+    has_individual = any(str(c.get("id")) not in board_ids for c in accepted)
+    accepted = [c for c in accepted if str(c.get("id")) not in board_ids]
+    if board_ids and not has_individual:
         for resume in resumes:
             if resume.get("is_board_batch"):
                 accepted.append(_board_batch_card(resume))
