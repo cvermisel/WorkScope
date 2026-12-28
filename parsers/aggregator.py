@@ -60,6 +60,12 @@ MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION = 3
 # Score given to a verified board listing kept as a fallback when a board blocks
 # HTML scraping (e.g. Avito) and only the filtered city+role listing URL exists.
 BOARD_BATCH_SCORE = 6
+# When HTML enrichment fails (403/timeout — Render's US IP is blocked by HH/
+# SuperJob), the candidate's Google title + snippet is all that is left. Such a
+# stub is shown ONLY when it carries at least this many characters of real,
+# whitespace-normalised candidate detail; thinner stubs (and every category/
+# listing URL) are dropped rather than exposed as a blind link.
+MIN_ENRICHED_CHARS = 80
 
 # --- Recency / zombie-resume filtering ----------------------------------------
 # A resume whose last activity/update year is older than
@@ -175,8 +181,29 @@ def extract_profile_text(html: str, limit: Optional[int] = MAX_PROFILE_CHARS) ->
 
 
 def _is_inactive(*texts: Any) -> bool:
-    """True when any of the given texts says the candidate is not job-hunting."""
-    return any(_INACTIVE_MARKER in str(t).lower() for t in texts if t)
+    """True when any of the given texts says the candidate is not job-hunting.
+
+    Text is whitespace-normalised first (``\\xa0`` / ``&nbsp;`` -> space) so a
+    marker such as ``"не\\xa0ищет\\xa0работу"`` is still caught.
+    """
+    return any(
+        _INACTIVE_MARKER in _normalise_activity_text(t).lower() for t in texts if t
+    )
+
+
+def _candidate_detail_chars(item: dict[str, Any]) -> int:
+    """Count the real, whitespace-normalised characters of a snippet-only stub.
+
+    Used when HTML enrichment failed: only the search title and snippet are left.
+    Both are whitespace-normalised (``\\xa0`` / ``&nbsp;`` -> space) and measured,
+    so a stub that carries almost no real candidate detail can be dropped instead
+    of being shown to the user as a blind link.
+    """
+    return len(
+        _normalise_activity_text(
+            " ".join(str(item.get(field) or "") for field in ("title", "about"))
+        )
+    )
 
 
 def _experience_from_text(text: str) -> Optional[str]:
@@ -484,12 +511,21 @@ async def resolve_profiles(
     """Expand listing pages into individual candidates and enrich single profiles.
 
     Every collected URL is fetched once:
-      * an individual resume page → its full text replaces the snippet;
-      * a listing/search page with candidate cards → expanded into separate
-        candidate items (never dropped);
-      * a listing page that cannot be parsed (e.g. Avito blocks scraping) → kept
-        as a verified board batch entry, so the search never returns 0 results
-        when real listings exist.
+      * an individual resume page → its full text replaces the snippet (and the
+        page is scanned for the "не ищет работу" marker and the activity date
+        BEFORE the 350-char truncation);
+      * a fetched listing/search page with candidate cards → expanded into
+        separate candidate items;
+      * a fetched listing page with no parseable cards → kept as a last-resort
+        board batch entry;
+      * a URL whose HTML fetch fails (403/timeout — Render's US IP is blocked by
+        HH/SuperJob) → never surfaced as a blind link: a category/listing URL is
+        always dropped and an individual stub is kept only when its title +
+        snippet carry at least MIN_ENRICHED_CHARS characters of real detail.
+
+    After enrichment every candidate is whitespace-normalised and re-checked for
+    the "не ищет работу" marker and a stale (zombie) activity year, so a
+    failed-enrichment stub can never smuggle an inactive or 2020 profile through.
 
     One fetch per URL keeps listing expansion + enrichment to a single round trip,
     and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
@@ -525,17 +561,28 @@ async def resolve_profiles(
             page = None
 
         if page is None:
-            # Fetch failed (blocked / timeout): keep a board listing as a verified
-            # batch entry, otherwise keep the raw snippet as-is.
-            if is_listing_url(url):
-                _add(_board_batch(item, filters))
+            # HTML enrichment failed (Render's US IP is blocked by HH/SuperJob, or
+            # a timeout). Never hand the user a blind link: a category/listing URL
+            # is always dropped, and an individual stub is kept only when its
+            # whitespace-normalised title + snippet carry real candidate detail.
+            if trace:
+                trace.enrich_fail += 1
+            if is_listing_url(url) or _candidate_detail_chars(item) < MIN_ENRICHED_CHARS:
                 if trace:
-                    trace.warn("enrich", f"подборка недоступна, сохранена как батч: {url}")
-            else:
-                if trace:
-                    trace.enrich_fail += 1
-                    trace.warn("enrich", f"не удалось загрузить профиль: {url}")
-                _add(item)
+                    trace.warn(
+                        "enrich",
+                        f"профиль недоступен, сниппет без деталей — пропущено: {url}",
+                    )
+                continue
+            snippet = _normalise_activity_text(item.get("about"))
+            if snippet:
+                item = {**item, "about": snippet}
+            if trace:
+                trace.warn(
+                    "enrich",
+                    f"профиль недоступен, оставлены данные сниппета: {url}",
+                )
+            _add(item)
             continue
 
         if is_individual_url(url):

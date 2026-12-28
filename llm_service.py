@@ -162,6 +162,19 @@ _EXECUTIVE_MARKERS = (
 )
 
 
+def _normalise_ws(text: Any) -> str:
+    """Collapse whitespace and decode non-breaking spaces/entities.
+
+    hh.ru and the search snippets interleave regular spaces, ``\\xa0`` and
+    ``&nbsp;`` (sometimes with no separator at all), so both the entity and the
+    character are turned into a plain space before the text is checked or sent to
+    the model — a marker such as ``"не\\xa0ищет\\xa0работу"`` is never missed.
+    """
+    return re.sub(
+        r"\s+", " ", str(text or "").replace("\xa0", " ").replace("&nbsp;", " ")
+    ).strip()
+
+
 def _is_operational_role(filters: dict[str, Any]) -> bool:
     """True when the requested role is line/operational staff."""
     text = " ".join(str(k) for k in (filters.get("keywords") or [])).lower()
@@ -180,8 +193,8 @@ def is_overqualified(resume: dict[str, Any]) -> bool:
 
 def _is_inactive(resume: dict[str, Any]) -> bool:
     """True when a resume states the candidate is not job-hunting."""
-    haystack = " ".join(
-        str(resume.get(field) or "") for field in ("title", "about")
+    haystack = _normalise_ws(
+        " ".join(str(resume.get(field) or "") for field in ("title", "about"))
     ).lower()
     return _INACTIVE_MARKER in haystack
 
@@ -382,7 +395,9 @@ def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for resume in raw_resumes:
         about = resume.get("about")
         if isinstance(about, str):
-            about = about[:MAX_RESUME_TEXT_CHARS]
+            # Normalise non-breaking spaces before capping so the prompt text is
+            # clean and the 350-char budget is spent on real words only.
+            about = _normalise_ws(about)[:MAX_RESUME_TEXT_CHARS]
         compact.append(
             {
                 "id": str(resume.get("id")),
