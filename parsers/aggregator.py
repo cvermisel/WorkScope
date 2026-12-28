@@ -69,10 +69,6 @@ BOARD_BATCH_SCORE = 6
 # keeps 2025-2027 activity and drops 2015-2024 zombie resumes, and in 2027 it
 # keeps 2026-2028 without any code change.
 STALE_YEAR_LOOKBACK = 1
-# Never let the stale filter shrink the shortlist below this many candidates; if
-# it would (e.g. a small town where every profile is old), the newest available
-# profiles are kept instead, with their update year noted in the summary.
-MIN_FRESH_CANDIDATES = 2
 # Activity/update markers on resume pages ("Был на сайте 12.05.2023",
 # "Была на сайте ...", "Обновлено 15.03.2024"). The keyword is paired with a
 # nearby 4-digit year to recover the latest activity date.
@@ -440,39 +436,17 @@ def _prioritise_profiles(
 def _drop_stale(
     candidates: list[dict[str, Any]], current_year: int
 ) -> list[dict[str, Any]]:
-    """Drop zombie resumes with no activity for more than ``STALE_YEAR_LOOKBACK``.
+    """Permanently drop zombie resumes older than ``current_year - STALE_YEAR_LOOKBACK``.
 
     A candidate whose (known) last activity/update year is older than
-    ``current_year - STALE_YEAR_LOOKBACK`` is removed so 2015-2024 zombie resumes
-    never reach the shortlist. As a safety net, if the surviving fresh set would be
-    smaller than ``MIN_FRESH_CANDIDATES`` (e.g. a small town where every profile is
-    old), the newest available profiles are kept instead, with their update year
-    surfaced in the summary. Profiles with no parsed date are never treated as
-    stale.
+    ``current_year - STALE_YEAR_LOOKBACK`` is removed for good — there is NO
+    safety fallback, so 2020-2024 zombie resumes are never resurrected into the
+    shortlist even when that leaves fewer (or zero) candidates. Profiles with no
+    parsed date are left untouched, since they cannot be proven stale.
     """
-    fresh = [
+    return [
         c for c in candidates if not _is_stale(c.get("last_active_year"), current_year)
     ]
-    if len(fresh) >= MIN_FRESH_CANDIDATES:
-        return fresh
-
-    stale = sorted(
-        (c for c in candidates if _is_stale(c.get("last_active_year"), current_year)),
-        key=lambda c: int(c.get("last_active_year") or 0),
-        reverse=True,
-    )
-    kept: list[dict[str, Any]] = []
-    for candidate in (fresh + stale)[:MIN_FRESH_CANDIDATES]:
-        year = candidate.get("last_active_year")
-        about = str(candidate.get("about") or "")
-        if year and str(year) not in about:
-            note = f"Обновлено: {year}"
-            candidate = {
-                **candidate,
-                "about": f"{note}. {about}".strip(". ")[:MAX_PROFILE_CHARS],
-            }
-        kept.append(candidate)
-    return kept
 
 
 async def resolve_profiles(
