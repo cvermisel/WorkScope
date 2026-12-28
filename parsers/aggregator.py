@@ -44,13 +44,16 @@ MAX_RAW_PROFILES = MAX_RAW_RESUMES
 # snippet from the search index. All fetches run at once with a fast per-page cap,
 # so enrichment finishes in ~3s total regardless of how many profiles were found.
 ENRICH_TIMEOUT = 3
-# Keep each enriched profile short: the LLM sees up to 12 candidates and the whole
+# Keep each enriched profile short: the LLM sees up to 15 candidates and the whole
 # prompt must stay well below Groq's free-tier token-per-minute limit, so a full
 # multi-thousand-character page dump would blow the budget (HTTP 413/429).
-MAX_PROFILE_CHARS = 350
+MAX_PROFILE_CHARS = 300
 # Cap on how many individual candidate profiles are forwarded to the LLM. Kept at
-# 12 so 12 * 350 chars stays at roughly 2,500 tokens.
-MAX_INDIVIDUAL_PROFILES = 12
+# 15 so 15 * 300 chars stays at roughly 2,500 tokens.
+MAX_INDIVIDUAL_PROFILES = 15
+# When at least this many genuine individual candidate profiles were expanded, the
+# unexpanded category/batch URLs are dropped entirely so the LLM only sees people.
+MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION = 3
 # Score given to a verified board listing kept as a fallback when a board blocks
 # HTML scraping (e.g. Avito) and only the filtered city+role listing URL exists.
 BOARD_BATCH_SCORE = 6
@@ -99,7 +102,7 @@ class AggregationResult:
     """Outcome of a multi-source search.
 
     Attributes:
-        candidates: scored, ranked candidates ready for the UI (3-7).
+        candidates: scored, ranked candidates ready for the UI (Top 4).
         raw_count: number of unique real resumes collected across sources.
         relevant_count: number of resumes forwarded to the LLM for scoring.
         sources: source badges that returned at least one resume.
@@ -253,6 +256,28 @@ def _board_batch(item: dict[str, Any], filters: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _prioritise_profiles(
+    resolved: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Put genuine individual candidates first, category/batch URLs last.
+
+    Individual profiles (``is_individual_url == True``) always come first so the
+    LLM sees real people before anything else. Unexpanded category/batch URLs are
+    pushed to the very end and dropped entirely once at least
+    ``MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION`` individual candidates exist — a paying
+    business wants vetted people, not search-page links.
+    """
+    individuals = [
+        c for c in resolved if is_individual_url(str(c.get("resume_url") or ""))
+    ]
+    others = [
+        c for c in resolved if not is_individual_url(str(c.get("resume_url") or ""))
+    ]
+    if len(individuals) >= MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION:
+        return individuals
+    return individuals + others
+
+
 async def resolve_profiles(
     items: list[dict[str, Any]], filters: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -348,12 +373,15 @@ async def resolve_profiles(
         if trace:
             trace.enrich_ok += 1
 
+    ordered = _prioritise_profiles(resolved)
     logger.info(
-        "Resolved %s candidates from %s fetched pages (listing pages expanded).",
-        len(resolved),
+        "Resolved %s candidates from %s fetched pages (%s individual, %s batch).",
+        len(ordered),
         len(targets),
+        sum(1 for c in ordered if is_individual_url(str(c.get("resume_url") or ""))),
+        sum(1 for c in ordered if not is_individual_url(str(c.get("resume_url") or ""))),
     )
-    return resolved[:MAX_INDIVIDUAL_PROFILES]
+    return ordered[:MAX_INDIVIDUAL_PROFILES]
 
 
 async def _guarded(

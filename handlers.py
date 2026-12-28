@@ -519,7 +519,7 @@ async def _run_search(
     sources_text = escape(", ".join(result.sources)) if result.sources else "—"
 
     header = (
-        f"✅ Нашли <b>{len(shown)}</b> подходящих кандидатов "
+        f"🏆 Топ-{MAX_CANDIDATES} лучших кандидата по вашему запросу "
         f"(источники: {sources_text}):"
     )
     await message.answer(header)
@@ -536,8 +536,8 @@ async def _run_search(
             f"доставлено {len(shown)} карточек: Telegram OK, БД записана, "
             "поиск списан"
         )
-    # Any recorded warning/error (e.g. a blocked board or enrichment failure)
-    # still triggers the full black-box report so nothing downstream is hidden.
+    # The black-box report is strictly manual: it auto-sends only on a hard
+    # failure with 0 candidates. The admin replays the last trace via /diag.
     await _send_diagnostic_report(message.bot, trace)
 
 
@@ -552,13 +552,13 @@ async def _safe_delete(message: Message) -> None:
 async def _send_diagnostic_report(
     bot: Bot, trace: Optional[diagnostics.DiagnosticTrace]
 ) -> None:
-    """Send ONE complete black-box report to every admin when there is a problem.
+    """Send ONE black-box report to every admin, only for a hard failure.
 
-    Fires whenever any stage recorded an error/warning OR the final candidate
-    list is empty, and lists ALL of them at once — never stopping after the
-    first warning.
+    Auto-sends only when the search delivered 0 candidates AND a hard error was
+    recorded, so routine warnings never spam the owner. The full trace stays
+    available on demand via the /diag admin command.
     """
-    if trace is None or not trace.has_problems:
+    if trace is None or not trace.should_auto_report:
         return
     text = trace.render()
     for admin_id in ADMIN_IDS:
