@@ -12,18 +12,17 @@ profiles concurrently, so this parser returns its deduplicated results as soon
 as the concurrent search requests finish.
 
 The three Serper queries use plain natural-language keywords — no ``site:`` or
-``/`` operators, which Serper rejects on free accounts ("Query pattern not
-allowed"). Recency is enforced natively by Google's ``tbs: qdr:y`` payload filter
-(past year) instead of a text year token, which would only match boilerplate
-``© 2026 HeadHunter`` footers on old 2016-2020 pages; every query also carries the
-negative keyword ``-"не ищет работу"`` so Google itself drops closed resumes.
-Together the queries cover all five supported boards. Board filtering is done in
-Python by ``_is_relevant``, which keeps real candidate resumes and drops
-category/directory pages and employer vacancies. The request is kept in the
-clean, standard API format (``X-API-KEY`` + ``Content-Type`` headers, a JSON body
-with ``q``/``gl``/``hl``/``num``/``tbs``); any non-200 response body is logged
-verbatim so the exact reason for a 400/403 is immediately visible in the
-production logs.
+``/`` operators, no quoted ``-"..."`` negative operators and no ``tbs`` field, all
+of which free Serper accounts reject ("Query pattern not allowed for free
+accounts"). The request is kept in the minimal, standard API format (``X-API-KEY``
+plus ``Content-Type`` headers, a JSON body with ``q``/``gl``/``hl``/``num``) that
+already returned ``HTTP 200``. Recency and inactivity are therefore enforced in
+Python, not at query time: ``_is_relevant`` keeps real candidate resumes and drops
+category/directory pages and employer vacancies, while the aggregator and
+``llm_service`` drop closed ("не ищет работу") resumes, stale zombies older than
+``current_year - 1`` and unverified category stubs. Together the queries cover all
+five supported boards. Any non-200 response body is logged verbatim so the exact
+reason for a 400/403 is immediately visible in the production logs.
 """
 
 import asyncio
@@ -57,12 +56,6 @@ _EXCLUDED_PATH_MARKERS = (
     "/vakansii/",  # vacancy listings
     "/vacancy/",  # employer vacancy pages
 )
-# Google recency filter (results from the past year), passed natively to Serper
-# via the ``tbs`` field — replaces the old text year token that matched footers.
-SERPER_TBS = "qdr:y"
-# Negative keyword appended to every query so Google itself removes closed
-# ("не ищет работу") resumes before they are returned.
-SERPER_EXCLUDE = '-"не ищет работу"'
 
 
 def _role_text(filters: dict[str, Any]) -> str:
@@ -76,18 +69,15 @@ def _role_text(filters: dict[str, Any]) -> str:
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     """Build the concurrent plain-language Serper queries targeting live resumes.
 
-    Free Serper accounts reject queries that contain ``site:`` or ``/`` operators
-    ("Query pattern not allowed"), so each query is plain natural language using
-    the board's brand name. Recency is enforced natively by Google's ``tbs:
-    qdr:y`` payload filter (see ``_serper_query``) — NOT by a text year token,
-    which would happily match the ``© 2026 HeadHunter`` footer of a 2016 page.
-    Every query also carries the negative keyword ``-"не ищет работу"`` so Google
-    itself removes closed resumes before they are returned:
+    Free Serper accounts reject any query that contains ``site:``, ``/`` or quoted
+    ``-"..."`` negative operators ("Query pattern not allowed for free accounts"),
+    so each query is pure natural language using the board's brand name —
+    recency/inactivity are enforced in Python afterwards, never at query time:
 
-      * Query 1 (HH): ``{role} {city} резюме hh -"не ищет работу"``
-      * Query 2 (Avito): ``{role} {city} резюме авито -"не ищет работу"``
+      * Query 1 (HH): ``{role} {city} резюме hh``
+      * Query 2 (Avito): ``{role} {city} резюме авито``
       * Query 3 (SuperJob + Rabota + Zarplata):
-        ``{role} {city} резюме superjob работа зарплата -"не ищет работу"``
+        ``{role} {city} резюме superjob работа зарплата``
 
     Category/directory URLs are dropped in Python by ``_is_relevant``. Each entry
     is ``(query, num)``.
@@ -95,9 +85,9 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
     raw = [
-        f"{role} {city} резюме hh {SERPER_EXCLUDE}",
-        f"{role} {city} резюме авито {SERPER_EXCLUDE}",
-        f"{role} {city} резюме superjob работа зарплата {SERPER_EXCLUDE}",
+        f"{role} {city} резюме hh",
+        f"{role} {city} резюме авито",
+        f"{role} {city} резюме superjob работа зарплата",
     ]
     return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
 
@@ -157,18 +147,19 @@ async def _serper_query(
 ) -> dict[str, Any]:
     """POST a single query to Serper and return its JSON payload.
 
-    The request uses the clean, standard Serper format: an ``X-API-KEY`` header
-    plus a strict JSON body containing ``q``/``gl``/``hl``/``num``/``tbs`` (no
-    extra fields and no ``None`` values). ``tbs: qdr:y`` is Google's native
-    "past year" recency filter, so old 2016-2020 pages never match. Whenever the
-    response is not HTTP 200 the full body is logged verbatim, so the exact reason
-    for a 400/403 is visible in the Render logs instead of just the status code.
+    The request uses the minimal, standard Serper format that free accounts
+    accept: an ``X-API-KEY`` header plus a strict JSON body containing only
+    ``q``/``gl``/``hl``/``num`` (no ``tbs`` field, no quoted ``-"..."`` operator —
+    both are rejected with "Query pattern not allowed for free accounts"). Whenever
+    the response is not HTTP 200 the full body is logged verbatim, so the exact
+    reason for a 400/403 is visible in the Render logs instead of just the status
+    code.
     """
     headers = {
         "X-API-KEY": SERPER_API_KEY.strip(),
         "Content-Type": "application/json",
     }
-    payload = {"q": query, "gl": "ru", "hl": "ru", "num": num, "tbs": SERPER_TBS}
+    payload = {"q": query, "gl": "ru", "hl": "ru", "num": num}
     async with session.post(SERPER_URL, headers=headers, json=payload) as resp:
         body = await resp.text()
         if resp.status != 200:
