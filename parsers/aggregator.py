@@ -46,10 +46,12 @@ MAX_RAW_PROFILES = MAX_RAW_RESUMES
 ENRICH_TIMEOUT = 3
 # Keep each enriched profile short: the LLM sees up to 15 candidates and the whole
 # prompt must stay well below Groq's free-tier token-per-minute limit, so a full
-# multi-thousand-character page dump would blow the budget (HTTP 413/429).
-MAX_PROFILE_CHARS = 300
+# multi-thousand-character page dump would blow the budget (HTTP 413/429). The
+# extracted "Опыт работы" block is hoisted to the very top of this summary so it is
+# never truncated away.
+MAX_PROFILE_CHARS = 350
 # Cap on how many individual candidate profiles are forwarded to the LLM. Kept at
-# 15 so 15 * 300 chars stays at roughly 2,500 tokens.
+# 15 so 15 * 350 chars stays at roughly 2,500 tokens.
 MAX_INDIVIDUAL_PROFILES = 15
 # When at least this many genuine individual candidate profiles were expanded, the
 # unexpanded category/batch URLs are dropped entirely so the LLM only sees people.
@@ -73,9 +75,28 @@ _SALARY_RE = re.compile(r"(\d[\d\s\u00a0]{2,})\s*(?:₽|руб)", re.IGNORECASE)
 _EXPERIENCE_RE = re.compile(
     r"опыт\s*(?:работы)?\s*[:\-]?\s*(\d{1,2})\s*(?:год|года|лет)", re.IGNORECASE
 )
+# "Опыт работы 5 лет 3 месяца" (years, optionally followed by months).
+_EXPERIENCE_TOTAL_RE = re.compile(
+    r"опыт\s+работы[^0-9]{0,25}(\d{1,2})\s*(?:год|года|лет|г\.)"
+    r"(?:[^0-9]{0,12}(\d{1,2})\s*мес)?",
+    re.IGNORECASE,
+)
+# Months-only tenure, e.g. "Опыт работы 8 месяцев".
+_EXPERIENCE_MONTHS_RE = re.compile(
+    r"опыт\s+работы[^0-9]{0,25}(\d{1,2})\s*мес", re.IGNORECASE
+)
+# hh.ru experience blocks (search-result summary + full resume block).
+_EXPERIENCE_QA_MARKERS = (
+    "resume-block-experience",
+    "resume-serp__resume_experience-sum",
+)
+# Candidates who explicitly state they are not job-hunting are dropped before
+# scoring so inactive people never reach the business owner's shortlist.
+_INACTIVE_MARKER = "не ищет работу"
 _LISTING_PATH_MARKERS = (
     "/search/resume",
     "/resume/search",
+    # hh.ru category resume pages, e.g. chelyabinsk.hh.ru/resumes/buhgalter-...
     "/resumes",
     "/rezume",  # Avito resume listing (e.g. /krasnoyarsk/rezume?q=...)
     "/podborka",
@@ -122,6 +143,70 @@ def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
         tag.decompose()
     text = re.sub(r"\s+", " ", soup.get_text(" ")).strip()
     return text[:limit]
+
+
+def _is_inactive(*texts: Any) -> bool:
+    """True when any of the given texts says the candidate is not job-hunting."""
+    return any(_INACTIVE_MARKER in str(t).lower() for t in texts if t)
+
+
+def _experience_from_text(text: str) -> Optional[str]:
+    """Pull a compact tenure block out of plain card/profile text."""
+    match = _EXPERIENCE_TOTAL_RE.search(text or "")
+    if match:
+        block = f"Опыт работы: {match.group(1)} г."
+        if match.group(2):
+            block += f" {match.group(2)} мес."
+        return block
+    match = _EXPERIENCE_MONTHS_RE.search(text or "")
+    if match:
+        return f"Опыт работы: {match.group(1)} мес."
+    return None
+
+
+def extract_experience_block(html: str) -> Optional[str]:
+    """Extract the "Опыт работы" block from a resume/listing HTML page.
+
+    Prefers the hh.ru ``data-qa`` experience blocks (which also carry the last job
+    title/company), then falls back to a plain-text tenure regex.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    for marker in _EXPERIENCE_QA_MARKERS:
+        node = soup.find(attrs={"data-qa": marker})
+        if node:
+            text = re.sub(r"\s+", " ", node.get_text(" ")).strip()
+            if text:
+                return text[:150]
+    return _experience_from_text(re.sub(r"\s+", " ", soup.get_text(" ")))
+
+
+def _build_summary(
+    title: Optional[str],
+    age: Optional[int],
+    salary: Optional[int],
+    experience_block: Optional[str],
+    body: Optional[str],
+    limit: int = MAX_PROFILE_CHARS,
+) -> Optional[str]:
+    """Build a candidate summary with Title/Age/Salary and the experience block first.
+
+    The extracted "Опыт работы" block is placed at the very top (right after the
+    title, age and salary) so a long page body can never truncate it away.
+    """
+    head = []
+    if title:
+        head.append(str(title).strip())
+    if age:
+        head.append(f"{age} лет")
+    if salary:
+        head.append(f"{salary} ₽")
+    if experience_block:
+        head.append(str(experience_block).strip())
+    prefix = ". ".join(part for part in head if part)
+    rest = re.sub(r"\s+", " ", str(body or "")).strip()
+    combined = f"{prefix}. {rest}".strip() if rest else prefix
+    combined = combined.strip()
+    return combined[:limit] if combined else None
 
 
 async def _fetch_page_html(
@@ -192,6 +277,10 @@ def parse_listing_cards(html: str, base_url: str) -> list[dict[str, Any]]:
         label = common.clean_text(anchor.get_text(" ")) or ""
         name, title = common.split_name_and_title(label)
 
+        # Inactive candidates ("не ищет работу") are dropped before scoring.
+        if _is_inactive(text, label):
+            continue
+
         age = None
         match = _AGE_RE.search(text)
         if match:
@@ -207,6 +296,14 @@ def parse_listing_cards(html: str, base_url: str) -> list[dict[str, Any]]:
         if match:
             experience_years = int(match.group(1))
 
+        summary = _build_summary(
+            title or common.clean_text(label),
+            age,
+            salary,
+            _experience_from_text(text),
+            text,
+        )
+
         cards.append(
             {
                 "id": common.make_id(url),
@@ -217,7 +314,7 @@ def parse_listing_cards(html: str, base_url: str) -> list[dict[str, Any]]:
                 "salary": salary,
                 "experience_years": experience_years,
                 "skills": [],
-                "about": text[:MAX_PROFILE_CHARS] or None,
+                "about": summary,
                 "resume_url": url,
                 "source": common.source_badge(url),
             }
@@ -339,16 +436,28 @@ async def resolve_profiles(
             continue
 
         if is_individual_url(url):
-            text = extract_profile_text(page)
-            if text:
-                item = {**item, "about": text}
+            body = extract_profile_text(page)
+            if _is_inactive(item.get("title"), item.get("about"), body):
+                # Inactive candidate ("не ищет работу") -> dropped before scoring.
+                if trace:
+                    trace.warn("enrich", f"неактивный кандидат (не ищет работу): {url}")
+                continue
+            summary = _build_summary(
+                item.get("title"),
+                item.get("age"),
+                item.get("salary"),
+                extract_experience_block(page),
+                body,
+            )
+            if summary:
+                item = {**item, "about": summary}
             _add(item)
             if trace:
                 trace.enrich_ok += 1
             continue
 
         cards = parse_listing_cards(page, url)
-        if len(cards) >= 2:
+        if cards:
             if trace:
                 trace.listing_pages += 1
                 trace.expanded += len(cards)
@@ -373,6 +482,11 @@ async def resolve_profiles(
         if trace:
             trace.enrich_ok += 1
 
+    # Final safety net: no inactive ("не ищет работу") candidate ever reaches the
+    # LLM, regardless of which branch produced it.
+    resolved = [
+        c for c in resolved if not _is_inactive(c.get("title"), c.get("about"))
+    ]
     ordered = _prioritise_profiles(resolved)
     logger.info(
         "Resolved %s candidates from %s fetched pages (%s individual, %s batch).",
