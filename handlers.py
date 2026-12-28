@@ -11,7 +11,7 @@ from html import escape
 from typing import Any, Optional
 
 from aiogram import Bot, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -22,6 +22,7 @@ from aiogram.types import (
 )
 
 import db
+import diagnostics
 from config import ADMIN_IDS, DAILY_SEARCH_LIMIT, MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
 from parsers import aggregator
 from parsers.common import source_badge
@@ -460,15 +461,17 @@ async def _run_search(
         await _progress(
             "⚠️ Сервис временно недоступен. Попробуйте ещё раз через минуту."
         )
+        await _report_pipeline_exception(message.bot, filters, exc)
         return
+
+    trace = result.trace
 
     # Nothing was retrieved from any source (likely a temporary IP block):
     # inform the user and do NOT charge the search.
     if result.raw_count == 0:
-        try:
-            await status.delete()
-        except Exception:  # noqa: BLE001 - deleting an old message is best-effort
-            logger.debug("Could not delete status message.", exc_info=True)
+        if trace:
+            trace.delivery = "нет резюме ни с одной площадки — поиск не списан"
+        await _safe_delete(status)
         await message.answer(
             "⚠️ Не удалось получить резюме ни с одной площадки — источники "
             "временно ограничили доступ с нашего сервера.\n\n"
@@ -476,12 +479,10 @@ async def _run_search(
             "пару минут.",
             reply_markup=main_menu_keyboard(),
         )
+        await _send_diagnostic_report(message.bot, trace)
         return
 
-    try:
-        await status.delete()
-    except Exception:  # noqa: BLE001 - deleting an old message is best-effort
-        logger.debug("Could not delete status message.", exc_info=True)
+    await _safe_delete(status)
 
     # Resumes were found, but none matched the requested role. Never show
     # unrelated professions, and do NOT charge the search.
@@ -492,12 +493,15 @@ async def _run_search(
             result.raw_count,
             result.relevant_count,
         )
+        if trace:
+            trace.delivery = "0 кандидатов (точных совпадений нет) — поиск не списан"
         await message.answer(
             "🔍 <b>По вашему запросу точных кандидатов не найдено</b> — "
             "попробуйте немного смягчить требования или расширить город.\n\n"
             "Поиск <b>не списан</b>.",
             reply_markup=main_menu_keyboard(),
         )
+        await _send_diagnostic_report(message.bot, trace)
         return
 
     # Deliver value first, then charge. Admins (ADMIN_IDS) always search for
@@ -526,6 +530,68 @@ async def _run_search(
         "Хотите новый подбор? Нажмите «🎯 Найти кадры».",
         reply_markup=main_menu_keyboard(),
     )
+
+    if trace:
+        trace.delivery = (
+            f"доставлено {len(shown)} карточек: Telegram OK, БД записана, "
+            "поиск списан"
+        )
+    # Any recorded warning/error (e.g. a blocked board or enrichment failure)
+    # still triggers the full black-box report so nothing downstream is hidden.
+    await _send_diagnostic_report(message.bot, trace)
+
+
+async def _safe_delete(message: Message) -> None:
+    """Delete a message, ignoring failures (best-effort cleanup)."""
+    try:
+        await message.delete()
+    except Exception:  # noqa: BLE001 - deleting an old message is best-effort
+        logger.debug("Could not delete status message.", exc_info=True)
+
+
+async def _send_diagnostic_report(
+    bot: Bot, trace: Optional[diagnostics.DiagnosticTrace]
+) -> None:
+    """Send ONE complete black-box report to every admin when there is a problem.
+
+    Fires whenever any stage recorded an error/warning OR the final candidate
+    list is empty, and lists ALL of them at once — never stopping after the
+    first warning.
+    """
+    if trace is None or not trace.has_problems:
+        return
+    text = trace.render()
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception as exc:  # noqa: BLE001 - one bad admin must not break others
+            logger.warning("Failed to send diagnostic to admin %s: %s", admin_id, exc)
+
+
+async def _report_pipeline_exception(
+    bot: Bot, filters: dict[str, Any], exc: BaseException
+) -> None:
+    """Record an unhandled pipeline exception and send the black-box report."""
+    trace = diagnostics.get_last_trace() or diagnostics.DiagnosticTrace(
+        filters=dict(filters)
+    )
+    trace.error("pipeline", f"необработанное исключение: {exc}")
+    trace.delivery = "прервано до доставки"
+    diagnostics.set_last_trace(trace)
+    await _send_diagnostic_report(bot, trace)
+
+
+@router.message(Command("diag"))
+async def cmd_diag(message: Message) -> None:
+    """Admin-only: replay the last search's full black-box trace on demand."""
+    if message.from_user is None or message.from_user.id not in ADMIN_IDS:
+        await message.answer("Команда доступна только администратору.")
+        return
+    trace = diagnostics.get_last_trace()
+    if trace is None:
+        await message.answer("Пока не было ни одного поиска — диагностика пуста.")
+        return
+    await message.answer(trace.render())
 
 
 async def _send_candidate_card(

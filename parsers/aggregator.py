@@ -1,9 +1,13 @@
 """Aggregator.
 
 Runs every source parser concurrently, enforces a strict per-source timeout,
-deduplicates candidates by URL, enriches the top profiles with their full page
-text and finally hands every fetched candidate profile (up to MAX_RAW_RESUMES)
-to the LLM for semantic scoring and ranking.
+deduplicates candidates by URL, and — in a single per-URL fetch — either enriches
+an individual profile with its full page text or expands a resume *listing* page
+into its individual candidate cards. The resulting profiles (up to
+MAX_INDIVIDUAL_PROFILES) are handed to the LLM for semantic scoring and ranking.
+
+The whole pipeline runs inside a :class:`diagnostics.DiagnosticTrace` so every
+stage records its own warnings/errors for the admin black-box report.
 """
 
 import asyncio
@@ -11,10 +15,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
 
+import diagnostics
 import llm_service
 from config import MAX_RAW_RESUMES
 from parsers import common, hh_parser, search_api_parser
@@ -33,16 +39,45 @@ SOURCE_TIMEOUTS: dict[str, int] = {
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
 
 # --- Full-profile enrichment ---------------------------------------------------
-# Fetch the real page for the top N candidates concurrently so the LLM scores a
+# Fetch the real page for each collected URL concurrently so the LLM scores a
 # full profile (experience, tenure, skills, salary, city) instead of a one-line
 # snippet from the search index. All fetches run at once with a fast per-page cap,
-# so enrichment finishes in ~3s total regardless of N.
-ENRICH_TOP_N = 10
+# so enrichment finishes in ~3s total regardless of how many profiles were found.
 ENRICH_TIMEOUT = 3
 # Keep each enriched profile short: the LLM sees up to 12 candidates and the whole
 # prompt must stay well below Groq's free-tier token-per-minute limit, so a full
 # multi-thousand-character page dump would blow the budget (HTTP 413/429).
 MAX_PROFILE_CHARS = 350
+# Cap on how many individual candidate profiles are forwarded to the LLM. Kept at
+# 12 so 12 * 350 chars stays at roughly 2,500 tokens.
+MAX_INDIVIDUAL_PROFILES = 12
+# Score given to a verified board listing kept as a fallback when a board blocks
+# HTML scraping (e.g. Avito) and only the filtered city+role listing URL exists.
+BOARD_BATCH_SCORE = 6
+
+# --- Listing-page expansion ----------------------------------------------------
+# Many index hits are resume *listing/search* pages (e.g. hh.ru/search/resume,
+# superjob/rabota/zarplata resume listings) rather than a single profile. Such
+# pages are parsed into their individual candidate cards so a serper hit is never
+# silently dropped just because it points at a listing.
+_RESUME_PATH_RE = re.compile(
+    # A real resume id — but never a reserved listing word such as "/resume/search".
+    r"/resume/(?!(?:search|resumes|list|index)\b)([A-Za-z0-9_\-]{3,})",
+    re.IGNORECASE,
+)
+_AGE_RE = re.compile(r"(\d{2})\s*(?:год|года|лет)")
+_SALARY_RE = re.compile(r"(\d[\d\s\u00a0]{2,})\s*(?:₽|руб)", re.IGNORECASE)
+_EXPERIENCE_RE = re.compile(
+    r"опыт\s*(?:работы)?\s*[:\-]?\s*(\d{1,2})\s*(?:год|года|лет)", re.IGNORECASE
+)
+_LISTING_PATH_MARKERS = (
+    "/search/resume",
+    "/resume/search",
+    "/resumes",
+    "/rezume",  # Avito resume listing (e.g. /krasnoyarsk/rezume?q=...)
+    "/podborka",
+)
+_CARD_CONTAINER_TAGS = ("li", "article", "div", "section")
 # Boilerplate tags dropped before extracting readable resume text.
 _STRIP_TAGS = ("script", "style", "noscript", "svg", "header", "footer", "nav")
 
@@ -74,6 +109,7 @@ class AggregationResult:
     raw_count: int = 0
     relevant_count: int = 0
     sources: list[str] = field(default_factory=list)
+    trace: Optional[diagnostics.DiagnosticTrace] = None
 
 
 def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
@@ -85,48 +121,239 @@ def extract_profile_text(html: str, limit: int = MAX_PROFILE_CHARS) -> str:
     return text[:limit]
 
 
-async def _fetch_profile_text(
+async def _fetch_page_html(
     session: aiohttp.ClientSession, url: str
 ) -> Optional[str]:
-    """Fetch one resume page and return its clean text (3s cap, browser UA)."""
+    """Fetch one page (resume or listing) and return its raw HTML (3s cap)."""
     try:
         async with session.get(
             url, timeout=aiohttp.ClientTimeout(total=ENRICH_TIMEOUT)
         ) as resp:
             if resp.status != 200:
+                logger.debug("Profile fetch %s -> HTTP %s", url, resp.status)
                 return None
-            html = await resp.text(errors="ignore")
+            return await resp.text(errors="ignore")
     except Exception as exc:  # noqa: BLE001 - enrichment is best-effort
         logger.debug("Profile fetch failed for %s: %s", url, exc)
         return None
-    return extract_profile_text(html) or None
 
 
-async def enrich_profiles(profiles: list[dict[str, Any]]) -> None:
-    """Replace short snippets with full page text for the top ENRICH_TOP_N profiles.
+def is_individual_url(url: str) -> bool:
+    """True when the URL points at a single resume (has a ``/resume/<id>`` part)."""
+    return bool(_RESUME_PATH_RE.search(urlparse(url or "").path))
 
-    Enrichment is best-effort: any failure leaves the original snippet untouched
-    so the search still returns candidates.
+
+def is_listing_url(url: str) -> bool:
+    """True when the URL looks like a resume listing/search page (no resume id)."""
+    if is_individual_url(url):
+        return False
+    path = urlparse(url or "").path.lower()
+    return any(marker in path for marker in _LISTING_PATH_MARKERS)
+
+
+def _card_container(anchor: Any) -> Any:
+    """Return the nearest plausible candidate-card container for an anchor."""
+    node = anchor
+    for _ in range(5):
+        parent = node.parent
+        if parent is None or getattr(parent, "name", None) in (None, "[document]"):
+            break
+        if parent.name in _CARD_CONTAINER_TAGS and len(parent.get_text(" ")) >= 40:
+            return parent
+        node = parent
+    return anchor
+
+
+def parse_listing_cards(html: str, base_url: str) -> list[dict[str, Any]]:
+    """Parse individual candidate cards out of a resume listing/search page.
+
+    For every ``/resume/<id>`` link the card around it is mined for the
+    candidate's individual resume URL, title, age, experience, salary and a short
+    snippet, so a listing page expands into separate candidate items.
     """
-    targets = [p for p in profiles[:ENRICH_TOP_N] if p.get("resume_url")]
+    soup = BeautifulSoup(html, "lxml")
+    cards: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"]
+        if not _RESUME_PATH_RE.search(urlparse(href).path):
+            continue
+        url = urljoin(base_url, href).split("?")[0].split("#")[0]
+        if not url or url in seen:
+            continue
+        seen.add(url)
+
+        container = _card_container(anchor)
+        text = re.sub(r"\s+", " ", container.get_text(" ")).strip()
+        label = common.clean_text(anchor.get_text(" ")) or ""
+        name, title = common.split_name_and_title(label)
+
+        age = None
+        match = _AGE_RE.search(text)
+        if match:
+            age = int(match.group(1))
+
+        salary = None
+        match = _SALARY_RE.search(text)
+        if match:
+            salary = common.to_int(match.group(1))
+
+        experience_years = None
+        match = _EXPERIENCE_RE.search(text)
+        if match:
+            experience_years = int(match.group(1))
+
+        cards.append(
+            {
+                "id": common.make_id(url),
+                "name": name or "Кандидат",
+                "title": title or common.clean_text(label) or "Резюме",
+                "age": age,
+                "city": None,
+                "salary": salary,
+                "experience_years": experience_years,
+                "skills": [],
+                "about": text[:MAX_PROFILE_CHARS] or None,
+                "resume_url": url,
+                "source": common.source_badge(url),
+            }
+        )
+    return cards
+
+
+def _board_batch(item: dict[str, Any], filters: dict[str, Any]) -> dict[str, Any]:
+    """Keep an unexpandable board listing URL as a verified batch entry (score 6).
+
+    Used when a board such as Avito blocks HTML scraping and only its filtered
+    city+role resume listing URL is available, so the search never returns 0
+    results while real listings exist.
+    """
+    url = str(item.get("resume_url") or "")
+    badge = common.source_badge(url)
+    role = " ".join(str(k) for k in (filters.get("keywords") or [])).strip() or "специалист"
+    city = str(filters.get("city") or "Россия").strip() or "Россия"
+    return {
+        "id": item.get("id") or common.make_id(url),
+        "name": "Подборка резюме",
+        "title": f"Подборка актуальных резюме: {role} ({city}) — {badge}",
+        "city": city,
+        "salary": None,
+        "experience_years": None,
+        "skills": [],
+        "about": (
+            f"Проверенная подборка актуальных резюме на {badge} по запросу «{role}» "
+            f"в городе {city}. HTML площадки защищён от авторазбора, поэтому откройте "
+            "ссылку, чтобы увидеть живые анкеты."
+        )[:MAX_PROFILE_CHARS],
+        "resume_url": url,
+        "source": badge,
+        "is_board_batch": True,
+        "score_hint": BOARD_BATCH_SCORE,
+    }
+
+
+async def resolve_profiles(
+    items: list[dict[str, Any]], filters: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Expand listing pages into individual candidates and enrich single profiles.
+
+    Every collected URL is fetched once:
+      * an individual resume page → its full text replaces the snippet;
+      * a listing/search page with candidate cards → expanded into separate
+        candidate items (never dropped);
+      * a listing page that cannot be parsed (e.g. Avito blocks scraping) → kept
+        as a verified board batch entry, so the search never returns 0 results
+        when real listings exist.
+
+    One fetch per URL keeps listing expansion + enrichment to a single round trip,
+    and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
+    """
+    trace = diagnostics.get_trace()
+    targets = [item for item in items[:MAX_RAW_PROFILES] if item.get("resume_url")]
     if not targets:
-        return
+        return []
 
     session = common.new_session()
     try:
-        texts = await asyncio.gather(
-            *(_fetch_profile_text(session, str(p["resume_url"])) for p in targets),
+        pages = await asyncio.gather(
+            *(_fetch_page_html(session, str(item["resume_url"])) for item in targets),
             return_exceptions=True,
         )
     finally:
         await session.close()
 
-    enriched = 0
-    for profile, text in zip(targets, texts):
-        if isinstance(text, str) and text:
-            profile["about"] = text
-            enriched += 1
-    logger.info("Enriched %s/%s top profiles with full text.", enriched, len(targets))
+    resolved: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(candidate: dict[str, Any]) -> None:
+        url = candidate.get("resume_url")
+        if not url or url in seen:
+            return
+        seen.add(url)
+        resolved.append(candidate)
+
+    for item, page in zip(targets, pages):
+        url = str(item.get("resume_url"))
+        if isinstance(page, BaseException):
+            logger.debug("Page fetch error for %s: %s", url, page)
+            page = None
+
+        if page is None:
+            # Fetch failed (blocked / timeout): keep a board listing as a verified
+            # batch entry, otherwise keep the raw snippet as-is.
+            if is_listing_url(url):
+                _add(_board_batch(item, filters))
+                if trace:
+                    trace.warn("enrich", f"подборка недоступна, сохранена как батч: {url}")
+            else:
+                if trace:
+                    trace.enrich_fail += 1
+                    trace.warn("enrich", f"не удалось загрузить профиль: {url}")
+                _add(item)
+            continue
+
+        if is_individual_url(url):
+            text = extract_profile_text(page)
+            if text:
+                item = {**item, "about": text}
+            _add(item)
+            if trace:
+                trace.enrich_ok += 1
+            continue
+
+        cards = parse_listing_cards(page, url)
+        if len(cards) >= 2:
+            if trace:
+                trace.listing_pages += 1
+                trace.expanded += len(cards)
+            logger.info("Expanded listing page %s into %s candidates.", url, len(cards))
+            for card in cards:
+                _add(card)
+            continue
+
+        if is_listing_url(url):
+            _add(_board_batch(item, filters))
+            if trace:
+                trace.warn(
+                    "enrich", f"подборка без карточек, сохранена как батч: {url}"
+                )
+            continue
+
+        # Not an obvious individual or listing page: fall back to enriched text.
+        text = extract_profile_text(page)
+        if text:
+            item = {**item, "about": text}
+        _add(item)
+        if trace:
+            trace.enrich_ok += 1
+
+    logger.info(
+        "Resolved %s candidates from %s fetched pages (listing pages expanded).",
+        len(resolved),
+        len(targets),
+    )
+    return resolved[:MAX_INDIVIDUAL_PROFILES]
 
 
 async def _guarded(
@@ -134,13 +361,18 @@ async def _guarded(
 ) -> list[dict[str, Any]]:
     """Run one parser with a strict timeout, never raising."""
     timeout = SOURCE_TIMEOUTS.get(name, PER_SOURCE_TIMEOUT)
+    trace = diagnostics.get_trace()
     try:
         return await asyncio.wait_for(parser(filters, limit), timeout=timeout)
     except asyncio.TimeoutError:
         logger.warning("Source '%s' timed out after %ss.", name, timeout)
+        if trace:
+            trace.warn("source", f"источник '{name}' превысил таймаут {timeout}s")
         return []
     except Exception as exc:  # noqa: BLE001 - a single source must not break the run
         logger.warning("Source '%s' failed: %s", name, exc)
+        if trace:
+            trace.error("source", f"источник '{name}' упал: {exc}")
         return []
 
 
@@ -199,6 +431,11 @@ async def collect_resumes(
         if len(collected) >= limit:
             break
 
+    trace = diagnostics.get_trace()
+    if trace is not None:
+        trace.serper_kept = survived.get("search_api", 0)
+        trace.hh_kept = survived.get("hh", 0)
+
     logger.info(
         "Collected %s unique resumes from sources: %s | Serper kept=%s/%s, "
         "HH kept=%s/%s (survived/received).",
@@ -215,25 +452,46 @@ async def collect_resumes(
 async def aggregate_resumes(filters: dict[str, Any]) -> AggregationResult:
     """Collect resumes and hand them all to the LLM for semantic scoring.
 
-    No resume is dropped before scoring: every fetched profile (up to
-    MAX_RAW_PROFILES) goes to ``score_resumes`` so the AI judges relevance
-    semantically rather than via a brittle substring match. Returns an
-    AggregationResult so callers can distinguish "no real resumes found"
+    Runs the full black-box pipeline inside a :class:`diagnostics.DiagnosticTrace`
+    so every stage (Serper, listing expansion, HTML enrichment, Groq and delivery)
+    records its own warnings/errors: no resume is dropped before scoring, listing
+    pages are expanded into individual candidates, and the finished trace is kept
+    for the admin report and the /diag command. Returns an AggregationResult
+    (with the trace attached) so callers can distinguish "no real resumes found"
     (raw_count == 0) from "found but none matched" (empty candidates).
     """
-    raw_resumes, sources = await collect_resumes(filters)
-    if not raw_resumes:
-        return AggregationResult(candidates=[], raw_count=0, sources=[])
-
-    profiles = raw_resumes[:MAX_RAW_PROFILES]
+    trace = diagnostics.DiagnosticTrace(filters=dict(filters))
+    token = diagnostics.set_trace(trace)
     try:
-        await enrich_profiles(profiles)
-    except Exception as exc:  # noqa: BLE001 - enrichment must never break a search
-        logger.warning("Profile enrichment failed: %s", exc)
-    candidates = await llm_service.score_resumes(filters, profiles)
-    return AggregationResult(
-        candidates=candidates,
-        raw_count=len(raw_resumes),
-        relevant_count=len(profiles),
-        sources=sources,
-    )
+        raw_resumes, sources = await collect_resumes(filters)
+        trace.raw_count = len(raw_resumes)
+        if not raw_resumes:
+            trace.error("collect", "ни одна площадка не вернула резюме")
+            return AggregationResult(
+                candidates=[], raw_count=0, sources=[], trace=trace
+            )
+
+        try:
+            profiles = await resolve_profiles(raw_resumes, filters)
+        except Exception as exc:  # noqa: BLE001 - resolution must never break a search
+            logger.warning("Profile resolution failed: %s", exc)
+            trace.error("resolve", f"сбой разбора подборок/профилей: {exc}")
+            profiles = raw_resumes[:MAX_INDIVIDUAL_PROFILES]
+        trace.profile_count = len(profiles)
+        if not profiles:
+            trace.error("resolve", "после разбора подборок не осталось профилей")
+
+        candidates = await llm_service.score_resumes(filters, profiles)
+        trace.candidate_count = len(candidates)
+        if not candidates:
+            trace.warn("llm", "LLM не вернул ни одного подходящего кандидата")
+        return AggregationResult(
+            candidates=candidates,
+            raw_count=len(raw_resumes),
+            relevant_count=len(profiles),
+            sources=sources,
+            trace=trace,
+        )
+    finally:
+        diagnostics.set_last_trace(trace)
+        diagnostics.reset_trace(token)

@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from openai import AsyncOpenAI
 
+import diagnostics
 from config import (
     LLM_API_KEY,
     LLM_BASE_URL,
@@ -246,24 +247,39 @@ async def _chat_with_fallback(
     messages: list[dict[str, str]], temperature: float, original: BaseException
 ) -> str:
     """Retry the same request on FALLBACK_MODEL after a 413/429 on the primary."""
+    trace = diagnostics.get_trace()
+    status = getattr(original, "status_code", "?")
     logger.warning(
         "Primary model '%s' hit HTTP %s; retrying on fallback model '%s'.",
         LLM_MODEL,
-        getattr(original, "status_code", "?"),
+        status,
         FALLBACK_MODEL,
     )
+    if trace is not None:
+        trace.llm_reason = f"HTTP {status} от {LLM_MODEL} (payload/token limit)"
+        trace.llm_fallback = f"{FALLBACK_MODEL}: запрос отправлен"
     try:
-        return await _create_completion(
+        content = await _create_completion(
             FALLBACK_MODEL, messages, temperature, json_mode=True
         )
+        if trace is not None:
+            trace.llm_fallback = f"{FALLBACK_MODEL}: успешно (JSON mode)"
+        return content
     except Exception as exc:  # noqa: BLE001 - fallback may also reject JSON mode
         logger.warning(
             "Fallback JSON-mode request failed (%s); retrying without response_format.",
             exc,
         )
-    return await _create_completion(
+        if trace is not None:
+            trace.llm_fallback = (
+                f"{FALLBACK_MODEL}: JSON-mode ошибка ({exc}), повтор без response_format"
+            )
+    content = await _create_completion(
         FALLBACK_MODEL, messages, temperature, json_mode=False
     )
+    if trace is not None:
+        trace.llm_fallback = f"{FALLBACK_MODEL}: успешно (без response_format)"
+    return content
 
 
 async def _chat_json(system_prompt: str, user_content: str, temperature: float) -> str:
@@ -276,17 +292,27 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
       3. on HTTP 413 (payload too large) or 429 (token-per-minute limit under
          concurrent users), the exact same request is immediately retried on
          ``FALLBACK_MODEL`` (Groq's high-throughput free model) before failing.
+
+    Every attempt's status is recorded in the diagnostics trace.
     """
+    trace = diagnostics.get_trace()
+    if trace is not None:
+        trace.llm_model = LLM_MODEL
     messages = [
         {"role": "system", "content": system_prompt + _JSON_FORMAT_INSTRUCTION},
         {"role": "user", "content": user_content},
     ]
 
     try:
-        return await _create_completion(
+        content = await _create_completion(
             LLM_MODEL, messages, temperature, json_mode=True
         )
+        if trace is not None:
+            trace.llm_primary = "успешно (JSON mode)"
+        return content
     except Exception as exc:  # noqa: BLE001 - provider may not support JSON mode
+        if trace is not None:
+            trace.llm_primary = f"ошибка: {exc}"
         if _is_rate_limit_error(exc):
             return await _chat_with_fallback(messages, temperature, exc)
         logger.warning(
@@ -294,10 +320,15 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
         )
 
     try:
-        return await _create_completion(
+        content = await _create_completion(
             LLM_MODEL, messages, temperature, json_mode=False
         )
+        if trace is not None:
+            trace.llm_primary = "успешно (без response_format)"
+        return content
     except Exception as exc:  # noqa: BLE001 - retry on the free model if throttled
+        if trace is not None:
+            trace.llm_primary = f"ошибка: {exc}"
         if _is_rate_limit_error(exc):
             return await _chat_with_fallback(messages, temperature, exc)
         raise
@@ -350,6 +381,34 @@ def _build_card(
     }
 
 
+def _board_batch_card(resume: dict[str, Any]) -> dict[str, Any]:
+    """Build a deterministic card for a verified board listing (score 6).
+
+    Used when a board (e.g. Avito) blocks HTML scraping and only its filtered
+    city+role resume listing URL is available: the listing is shown as a
+    trustworthy backup entry instead of the search returning nothing.
+    """
+    try:
+        score = int(resume.get("score_hint") or 6)
+    except (TypeError, ValueError):
+        score = 6
+    return {
+        "id": resume.get("id"),
+        "name": resume.get("name") or "Подборка резюме",
+        "age": None,
+        "score": score,
+        "experience": resume.get("title") or "",
+        "pros": [str(resume.get("about") or "")],
+        "risks": [
+            "Площадка блокирует автопарсинг — откройте подборку и проверьте "
+            "анкеты вручную."
+        ],
+        "question": "",
+        "resume_url": resume.get("resume_url"),
+        "source": resume.get("source"),
+    }
+
+
 async def score_resumes(
     filters: dict[str, Any],
     raw_resumes: list[dict[str, Any]],
@@ -381,21 +440,21 @@ async def score_resumes(
     payload = {"filters": filters, "candidates": _compact_resumes(resumes)}
     user_content = json.dumps(payload, ensure_ascii=False)
 
+    model_candidates: list[Any] = []
     try:
         content = await _chat_json(_SCORE_SYSTEM_PROMPT, user_content, temperature=0.3)
         parsed = _safe_json(content)
+        raw_candidates = parsed.get("candidates")
+        if isinstance(raw_candidates, list):
+            model_candidates = raw_candidates
+        else:
+            logger.warning("score_resumes returned no candidate list.")
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         logger.error("score_resumes failed: %s", exc)
-        return []
-
-    candidates = parsed.get("candidates")
-    if not isinstance(candidates, list):
-        logger.warning("score_resumes returned no candidate list.")
-        return []
 
     grade_protect = _is_operational_role(filters)
     accepted: list[dict[str, Any]] = []
-    for item in candidates:
+    for item in model_candidates:
         if not isinstance(item, dict):
             continue
         resume = by_id.get(str(item.get("id")))
@@ -423,6 +482,17 @@ async def score_resumes(
         if score < PARTIAL_CANDIDATE_SCORE:
             continue
         accepted.append(_build_card(resume, item, score))
+
+    # Never return empty when verified board listings exist: force-include the
+    # board-batch entries (score 6) that could not be expanded (e.g. Avito blocks
+    # scraping), replacing any model card for the same id with the deterministic
+    # "Подборка актуальных резюме" card so the direct filtered URL is always shown.
+    board_ids = {str(r.get("id")) for r in resumes if r.get("is_board_batch")}
+    if board_ids:
+        accepted = [c for c in accepted if str(c.get("id")) not in board_ids]
+        for resume in resumes:
+            if resume.get("is_board_batch"):
+                accepted.append(_board_batch_card(resume))
 
     accepted.sort(key=lambda c: c["score"], reverse=True)
     return accepted[:MAX_CANDIDATES]
