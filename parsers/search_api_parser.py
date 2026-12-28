@@ -2,7 +2,7 @@
 
 Boards such as Avito, Rabota.ru, SuperJob and Zarplata.ru aggressively block
 cloud server IPs, so instead of scraping them directly we query a search index:
-  1. Serper.dev (``SERPER_API_KEY``) when configured — three plain Google queries
+  1. Serper.dev (``SERPER_API_KEY``) when configured — four plain Google queries
      run concurrently so all complete in ~1.5s;
   2. the public DuckDuckGo HTML endpoint, used only when Serper is unavailable or
      returned nothing.
@@ -11,7 +11,7 @@ No individual profile page is fetched here: the aggregator enriches the top
 profiles concurrently, so this parser returns its deduplicated results as soon
 as the concurrent search requests finish.
 
-The three Serper queries use plain natural-language keywords — no ``site:`` or
+The four Serper queries use plain natural-language keywords — no ``site:`` or
 ``/`` operators, which Serper rejects on free accounts ("Query pattern not
 allowed") — and together cover all five supported boards. Board filtering is
 done in Python by ``_is_relevant``, which keeps candidate profiles from the
@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -58,21 +59,34 @@ def _role_text(filters: dict[str, Any]) -> str:
 
 
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
-    """Build the three concurrent plain-language Serper queries.
+    """Build the concurrent plain-language Serper queries targeting fresh resumes.
 
     Free Serper accounts reject queries that contain ``site:`` or ``/``
     operators ("Query pattern not allowed"), so each query is plain natural
-    language using the board's brand name. Query 1 targets HH, query 2 Avito and
-    query 3 SuperJob + Rabota.ru + Zarplata.ru together; the returned URLs are
-    filtered to the supported boards in Python by ``_is_relevant``. Each entry is
-    ``(query, num)``.
+    language using the board's brand name. The current year (and, for HH, the
+    previous year too) is appended so the index surfaces freshly-updated resume
+    pages — HH resume pages always print ``Обновлено DD.MM.YYYY`` in visible text
+    — and old 2020-2023 zombie resumes are pushed out of the results:
+
+      * Query 1 (HH): ``{role} {city} резюме hh {current_year}``
+      * Query 2 (Avito): ``{role} {city} резюме авито``
+      * Query 3 (SuperJob + Rabota + Zarplata):
+        ``{role} {city} резюме superjob работа зарплата {current_year}``
+      * Query 4 (HH backup): ``{role} {city} резюме hh {current_year - 1}``
+
+    Returned URLs are filtered to the supported boards in Python by
+    ``_is_relevant``. Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
+    current_year = datetime.now(timezone.utc).year
     raw = [
-        f"{role} {city} резюме hh",
+        f"{role} {city} резюме hh {current_year}",
         f"{role} {city} резюме авито",
-        f"{role} {city} резюме superjob работа зарплата",
+        f"{role} {city} резюме superjob работа зарплата {current_year}",
+        # Parallel backup query so recent prior-year active candidates are also
+        # captured (both current-year and current_year - 1 resumes are fresh).
+        f"{role} {city} резюме hh {current_year - 1}",
     ]
     return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
 
