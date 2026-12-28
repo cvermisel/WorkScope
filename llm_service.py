@@ -59,6 +59,12 @@ _SCORE_SYSTEM_PROMPT = (
     "mandatory. When it is true, candidates with verified relevant experience rank higher (8-10) "
     "and missing experience is noted as a risk; when it is false, score candidates fairly (7-9) "
     "without penalising a lack of tenure. "
+    "EXPERIENCE-FIELD RULE: each candidate's summary may begin with an extracted \"Опыт работы\" "
+    "block (months/years of experience and the last job title/company). Read that field directly "
+    "as hard evidence: candidates with verified long tenure get accurate high scores (8-10) and a "
+    "concrete experience summary that quotes those exact years and the last workplace. "
+    "INACTIVE RULE: strictly SKIP any candidate whose profile or status says they are not looking "
+    "for work (the text contains \"не ищет работу\") — never output them (treat as score 1). "
     "GRADE RULE: for line/operational staff (e.g. \"бариста\", \"продавец-кассир\", \"слесарь\", "
     "\"курьер\") strictly exclude overqualified management and executive profiles such as "
     "\"директор ресторана\", \"управляющий\" or \"руководитель отдела\" — give them a score of 1, "
@@ -73,8 +79,11 @@ _SCORE_SYSTEM_PROMPT = (
     "practical skills above those with only a bare job title; "
     "2) length and stability of relevant experience — reward long, stable tenure and penalise "
     "frequent 1-2 month job-hopping; "
-    "3) local residence in the requested city — strongly prefer candidates who already live in "
-    "the target city over those merely \"willing to relocate\"; "
+    "3) local residence in the requested city or its region — strongly prefer candidates who "
+    "already live in the target city, and treat suburbs and smaller towns inside the SAME "
+    "oblast/krai/region (e.g. Кунашак or Копейск when searching for Челябинск) as valid local "
+    "residents with NO location penalty, mentioning the town name neutrally; only mark down "
+    "candidates from a different region or those merely \"willing to relocate\"; "
     "4) salary fit — when the employer specified a salary cap, prioritise candidates within "
     "budget; when the salary filter is null/absent, ignore price completely and rank purely on "
     "skills, tenure stability and local fit. "
@@ -106,13 +115,17 @@ _JSON_FORMAT_INSTRUCTION = (
 )
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
-# Kept small so a single prompt (15 candidates at ~300 chars each) uses only
+# Kept small so a single prompt (15 candidates at ~350 chars each) uses only
 # ~2,500 tokens — roughly 3x below Groq's 8,000 token-per-minute free-tier cap.
 MAX_SCORED_RESUMES = 15
 
 # Per-candidate resume text cap. Guards against index snippets and cached full
-# text that are longer than the enrichment cap, keeping the prompt compact.
-MAX_RESUME_TEXT_CHARS = 300
+# text that are longer than the enrichment cap, keeping the prompt compact. The
+# extracted "Опыт работы" block sits at the very top, so it survives this cap.
+MAX_RESUME_TEXT_CHARS = 350
+
+# Candidates who state they are not job-hunting are never scored or shown.
+_INACTIVE_MARKER = "не ищет работу"
 
 # High-throughput Groq free model used automatically when the primary model
 # rejects a request with HTTP 413 (payload too large) or 429 (token-per-minute
@@ -163,6 +176,14 @@ def is_overqualified(resume: dict[str, Any]) -> bool:
         str(resume.get(field) or "") for field in ("title", "about")
     ).lower()
     return any(marker in haystack for marker in _EXECUTIVE_MARKERS)
+
+
+def _is_inactive(resume: dict[str, Any]) -> bool:
+    """True when a resume states the candidate is not job-hunting."""
+    haystack = " ".join(
+        str(resume.get(field) or "") for field in ("title", "about")
+    ).lower()
+    return _INACTIVE_MARKER in haystack
 
 
 def _strip_code_fences(text: str) -> str:
@@ -448,6 +469,9 @@ async def score_resumes(
     never labelled as partial. Generic category/listing cards are excluded
     whenever individual candidates exist.
     """
+    # Defensive: drop any inactive candidate ("не ищет работу") before scoring, so
+    # such profiles never reach the business owner's shortlist.
+    raw_resumes = [r for r in raw_resumes if not _is_inactive(r)]
     if not raw_resumes:
         return []
 
