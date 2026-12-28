@@ -48,10 +48,14 @@ _STRIP_TAGS = ("script", "style", "noscript", "svg", "header", "footer", "nav")
 
 ParserCallable = Callable[[dict[str, Any], int], Awaitable[list[dict[str, Any]]]]
 
-# Every source runs concurrently; order only affects logging.
+# Sources are merged in this exact order. The Serper-backed ``search_api``
+# source actually searched ``{role} {city}`` across all five boards, so its
+# resumes are added FIRST and fill the budget before the generic ``hh``
+# fallback — a large HH batch can therefore never push Serper's resumes out of
+# the combined list.
 _SOURCES: list[tuple[str, ParserCallable]] = [
-    ("hh", hh_parser.search_resumes),
     ("search_api", search_api_parser.search_resumes),
+    ("hh", hh_parser.search_resumes),
 ]
 
 
@@ -60,7 +64,7 @@ class AggregationResult:
     """Outcome of a multi-source search.
 
     Attributes:
-        candidates: scored, ranked candidates ready for the UI (5-7).
+        candidates: scored, ranked candidates ready for the UI (3-7).
         raw_count: number of unique real resumes collected across sources.
         relevant_count: number of resumes forwarded to the LLM for scoring.
         sources: source badges that returned at least one resume.
@@ -145,35 +149,65 @@ async def collect_resumes(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Fetch and deduplicate resumes from all sources concurrently.
 
-    Returns the deduplicated resume list and the list of contributing sources.
+    Every source still runs concurrently, but the results are merged in
+    ``_SOURCES`` priority order: the Serper-backed ``search_api`` resumes (which
+    actually matched ``{role} {city}``) are added first and fill the budget
+    ahead of the generic ``hh`` fallback. A full HH batch can therefore never
+    consume the whole budget and push the Serper resumes out — the exact bug
+    that produced ``Collected 25 unique resumes from sources: ['HH.ru']`` right
+    after ``Serper parser collected 18 resumes``.
+
+    Returns the deduplicated resume list and the contributing source badges,
+    and logs how many Serper vs HH resumes survived deduplication.
     """
     batches = await asyncio.gather(
         *(_guarded(name, parser, filters, limit) for name, parser in _SOURCES),
         return_exceptions=True,
     )
 
+    received: dict[str, int] = {}
+    for (name, _parser), batch in zip(_SOURCES, batches):
+        if isinstance(batch, BaseException):
+            logger.warning("Source '%s' raised: %s", name, batch)
+            received[name] = 0
+        else:
+            received[name] = len(batch)
+
     collected: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     sources: list[str] = []
+    survived: dict[str, int] = {}
 
-    for batch in batches:
+    for (name, _parser), batch in zip(_SOURCES, batches):
         if isinstance(batch, BaseException):
-            logger.warning("Unexpected parser exception: %s", batch)
+            survived[name] = 0
             continue
+        kept = 0
         for item in batch:
             url = item.get("resume_url")
             if not url or url in seen_urls:
                 continue
             seen_urls.add(url)
             collected.append(item)
+            kept += 1
             badge = item.get("source")
             if badge and badge not in sources:
                 sources.append(badge)
             if len(collected) >= limit:
                 break
+        survived[name] = kept
+        if len(collected) >= limit:
+            break
 
     logger.info(
-        "Collected %s unique resumes from sources: %s", len(collected), sources or "none"
+        "Collected %s unique resumes from sources: %s | Serper kept=%s/%s, "
+        "HH kept=%s/%s (survived/received).",
+        len(collected),
+        sources or "none",
+        survived.get("search_api", 0),
+        received.get("search_api", 0),
+        survived.get("hh", 0),
+        received.get("hh", 0),
     )
     return collected, sources
 
