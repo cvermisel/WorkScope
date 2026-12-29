@@ -5,6 +5,12 @@ Strategies, in order:
      ``HH-User-Agent`` header and an optional bearer token;
   2. public web search (``hh.ru/search/resume``) as a token-free fallback.
 
+Both strategies always pass ``text={role}`` (the target profession keywords) and
+sort results by the freshest publication/update date
+(``order_by="publication_time"``), so the direct HH fallback returns genuinely
+fresh, active candidates for the requested role in the requested city rather
+than random professions ordered by relevance.
+
 City names are resolved to hh.ru ``area`` IDs dynamically through
 ``api.hh.ru/suggests/areas`` (with a fast local cache). Search keywords are
 expanded with LLM-generated synonyms so even small cities return real resumes.
@@ -28,11 +34,30 @@ HH_BASE = "https://hh.ru"
 
 SOURCE = "HH.ru"
 
+# Sort every resume request by the freshest publication/update date so the
+# direct-API/web fallback surfaces genuinely fresh, active candidates instead of
+# the default relevance-ranked mix (which returns stale, random professions).
+ORDER_BY_FRESH = "publication_time"
+
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
 
 # Cap the number of phrases we fan out per search to stay within time budgets.
 MAX_PHRASES = 2
+
+
+def _fallback_role_text(filters: dict[str, Any]) -> str:
+    """Role keywords used when no synonym phrase is available for a request.
+
+    Guarantees every direct HH request still searches for ``{role}`` — never an
+    empty, profession-agnostic query.
+    """
+    keywords = " ".join(str(k) for k in (filters.get("keywords") or [])).strip()
+    if not keywords:
+        keywords = " ".join(str(k) for k in (filters.get("keywords_list") or [])).strip()
+    if not keywords:
+        keywords = " ".join(str(m) for m in (filters.get("must_have") or [])).strip()
+    return keywords
 
 
 def _api_headers() -> dict[str, str]:
@@ -97,8 +122,15 @@ async def _lookup_area(
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
-    """Search hh.ru resumes across all synonym phrases via API and/or web."""
+    """Search hh.ru resumes across all synonym phrases via API and/or web.
+
+    Every request carries ``text={role}`` (the synonym phrase, falling back to
+    the raw role keywords so the query is never empty/profession-agnostic) and
+    ``order_by=publication_time`` so the fallback surfaces the freshest active
+    candidates for the target role in the target city.
+    """
     phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
+    fallback_role = _fallback_role_text(filters)
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -108,10 +140,12 @@ async def search_resumes(
         for phrase in phrases:
             if len(results) >= limit:
                 break
+            # Never send an empty text: fall back to the target role keywords.
+            text = phrase or fallback_role
             remaining = limit - len(results)
             for batch in (
-                await _search_api(session, filters, phrase, area, remaining),
-                await _search_web(session, filters, phrase, area, remaining),
+                await _search_api(session, filters, text, area, remaining),
+                await _search_web(session, filters, text, area, remaining),
             ):
                 for item in batch:
                     url = item.get("resume_url")
@@ -131,11 +165,15 @@ async def _search_api(
     area: Optional[int],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Query the official resumes API."""
+    """Query the official resumes API (role text, sorted by freshest first)."""
     if limit <= 0:
         return []
 
-    params: dict[str, Any] = {"per_page": min(limit, 25)}
+    params: dict[str, Any] = {
+        "per_page": min(limit, 25),
+        # Freshest publication/update date first — genuinely fresh, active people.
+        "order_by": ORDER_BY_FRESH,
+    }
     if phrase:
         params["text"] = phrase
     if area is not None:
@@ -163,11 +201,14 @@ async def _search_web(
     area: Optional[int],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scrape the public hh.ru resume search page."""
+    """Scrape the public hh.ru resume search page (freshest role matches first)."""
     if limit <= 0:
         return []
 
-    params: dict[str, Any] = {}
+    params: dict[str, Any] = {
+        # Same freshness sort on the web endpoint as on the JSON API.
+        "order_by": ORDER_BY_FRESH,
+    }
     if phrase:
         params["text"] = phrase
     if area is not None:

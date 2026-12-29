@@ -16,10 +16,15 @@ The three Serper queries use plain natural-language keywords — no ``site:`` or
 of which free Serper accounts reject ("Query pattern not allowed for free
 accounts"). The request is kept in the minimal, standard API format (``X-API-KEY``
 plus ``Content-Type`` headers, a JSON body with ``q``/``gl``/``hl``/``num``) that
-already returned ``HTTP 200``. Recency and inactivity are therefore enforced in
-Python, not at query time: ``_is_relevant`` keeps real candidate resumes and drops
-category/directory pages and employer vacancies, while the aggregator and
-``llm_service`` drop closed ("не ищет работу") resumes, stale zombies older than
+already returned ``HTTP 200``. Each query asks for up to ``num=25`` results so the
+depth of the crawl never bottlenecks the yield. Recency and inactivity are
+therefore enforced in Python, not at query time: ``_is_relevant`` keeps real
+candidate resumes — for Avito/SuperJob/Rabota/Zarplata any result whose Google
+title/snippet mentions "резюме", "ищу работу" or "опыт" is accepted even when the
+URL path lacks "/resume/" (Avito profiles live under "/predlozheniya_uslug/" or
+category paths) — and drops category/directory pages and employer vacancies
+("требуется", "вакансия компании"), while the aggregator and ``llm_service`` drop
+closed ("не ищет работу") resumes, stale zombies older than
 ``current_year - 1`` and unverified category stubs. Together the queries cover all
 five supported boards. Any non-200 response body is logged verbatim so the exact
 reason for a 400/403 is immediately visible in the production logs.
@@ -43,19 +48,54 @@ logger = logging.getLogger(__name__)
 SERPER_URL = "https://google.serper.dev/search"
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
-# Every Serper query asks for up to 15 results.
-SERPER_NUM = 15
+# Every Serper query asks for up to 25 results (deeper crawl => more fresh
+# candidates per board before Python-side relevance filtering trims the set).
+SERPER_NUM = 25
 
 # Root domains of the five supported job boards (regional subdomains included).
 _BOARD_ROOTS = ("hh.ru", "avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
-# Category/directory and employer pages — always dropped so Serper only ever
-# surfaces actual candidate resumes (``/resume/<id>``, ``/rezume/``).
+# The four non-HH boards whose genuine resume pages rarely live under a
+# ``/resume/`` URL path: Avito profiles sit under ``/predlozheniya_uslug/`` or
+# plain category paths, SuperJob/Rabota/Zarplata use other id schemes too. For
+# these boards relevance is decided by the Google title/snippet text, never by
+# the URL path alone.
+_NON_HH_BOARD_ROOTS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+# Category/directory and employer pages on hh.ru — always dropped so Serper only
+# ever surfaces actual candidate resumes (``/resume/<id>``, ``/rezume/``).
 _EXCLUDED_PATH_MARKERS = (
     "/resumes/",  # hh.ru category pages (chelyabinsk.hh.ru/resumes/buhgalter-...)
     "/resume/category-",  # hh.ru category listing
     "/vakansii/",  # vacancy listings
     "/vacancy/",  # employer vacancy pages
 )
+# Candidate-side markers proving the page is a real resume of a person looking
+# for work (checked case-insensitively in the Google title + snippet).
+_RESUME_TEXT_MARKERS = ("резюме", "ищу работу", "опыт")
+# Employer job-ad markers — such results are never genuine candidate resumes.
+_EMPLOYER_AD_MARKERS = ("требуется", "вакансия компании")
+# URL-path equivalents used when no title/snippet text is available at all.
+_EMPLOYER_PATH_MARKERS = ("/vakansii/", "/vacancy/", "/vacancies/")
+
+
+def _board_root_for(host: str) -> Optional[str]:
+    """Return the supported board root that ``host`` belongs to, else None."""
+    for root in _BOARD_ROOTS:
+        if _host_matches(host, root):
+            return root
+    return None
+
+
+def _looks_like_resume(title: Optional[str], snippet: Optional[str]) -> bool:
+    """True when a Google title/snippet reads like a genuine candidate resume.
+
+    The combined lowercase text must mention one of the candidate markers
+    (``резюме`` / ``ищу работу`` / ``опыт``) and must NOT read like an employer
+    job ad (``требуется`` / ``вакансия компании``).
+    """
+    text = f"{title or ''} {snippet or ''}".lower()
+    if any(marker in text for marker in _EMPLOYER_AD_MARKERS):
+        return False
+    return any(marker in text for marker in _RESUME_TEXT_MARKERS)
 
 
 def _role_text(filters: dict[str, Any]) -> str:
@@ -101,20 +141,38 @@ def _host_matches(host: str, root: str) -> bool:
     return host == root or host.endswith("." + root)
 
 
-def _is_relevant(url: str) -> bool:
+def _is_relevant(
+    url: str,
+    title: Optional[str] = None,
+    snippet: Optional[str] = None,
+) -> bool:
     """Accept real candidate resumes, never category/directory or vacancy pages.
 
-    A URL qualifies when its host is one of the supported boards (or a regional
-    subdomain such as ``irkutsk.hh.ru``) and its path is neither a category/
-    directory page (``/resumes/``, ``/resume/category-``) nor an employer vacancy
-    page (``/vakansii/``, ``/vacancy/``) — so Serper focuses on actual resumes.
+    * ``hh.ru`` URLs must not point at category/directory pages (``/resumes/``,
+      ``/resume/category-``) or employer vacancy pages (``/vakansii/``,
+      ``/vacancy/``).
+    * Avito / SuperJob / Rabota.ru / Zarplata.ru genuine resumes rarely contain
+      ``/resume/`` in the URL path (Avito profiles live under
+      ``/predlozheniya_uslug/`` or plain category paths), so those URLs are NEVER
+      rejected merely because the path lacks ``/resume/``. Instead, any result
+      from those domains whose Google title/snippet mentions ``резюме``,
+      ``ищу работу`` or ``опыт`` — and is not an employer job ad (``требуется``,
+      ``вакансия компании``) — is accepted. When no title/snippet is available
+      (e.g. DuckDuckGo anchor-only hits) the URL alone decides: only the
+      employer-vacancy path markers exclude a non-HH board URL.
     """
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
     path = parsed.path.lower()
-    if not any(_host_matches(host, root) for root in _BOARD_ROOTS):
+    root = _board_root_for(host)
+    if root is None:
         return False
-    return not any(marker in path for marker in _EXCLUDED_PATH_MARKERS)
+    if root == "hh.ru":
+        return not any(marker in path for marker in _EXCLUDED_PATH_MARKERS)
+    # Non-HH boards: text evidence wins whenever it is present.
+    if title or snippet:
+        return _looks_like_resume(title, snippet)
+    return not any(marker in path for marker in _EMPLOYER_PATH_MARKERS)
 
 
 async def search_resumes(
@@ -221,14 +279,16 @@ async def _serper_search(
         kept_before = len(results)
         for item in organic:
             url = item.get("link")
-            if not url or url in seen or not _is_relevant(url):
+            title = item.get("title")
+            snippet = item.get("snippet")
+            if not url or url in seen or not _is_relevant(url, title, snippet):
                 continue
             seen.add(url)
             results.append(
                 _build_candidate(
                     url=url,
-                    title=item.get("title"),
-                    snippet=item.get("snippet"),
+                    title=title,
+                    snippet=snippet,
                     filters=filters,
                 )
             )
@@ -304,16 +364,20 @@ def _collect_ddg(
             continue
 
         url = _decode_ddg_url(anchor.get("href") or "")
-        if not url or url in seen or not _is_relevant(url):
+        if not url or url in seen:
             continue
-        seen.add(url)
 
         snippet_node = node.select_one(".result__snippet")
         snippet = common.clean_text(snippet_node.get_text(" ")) if snippet_node else None
+        title = common.clean_text(anchor.get_text(" "))
+        if not _is_relevant(url, title, snippet):
+            continue
+        seen.add(url)
+
         results.append(
             _build_candidate(
                 url=url,
-                title=common.clean_text(anchor.get_text(" ")),
+                title=title,
                 snippet=snippet,
                 filters=filters,
             )
