@@ -66,6 +66,20 @@ BOARD_BATCH_SCORE = 6
 # whitespace-normalised candidate detail; thinner stubs (and every category/
 # listing URL) are dropped rather than exposed as a blind link.
 MIN_ENRICHED_CHARS = 80
+# Avito/SuperJob/Rabota/Zarplata block direct HTML scraping from Render's US IP
+# ("профиль недоступен"), so their candidates can never be enriched. Instead of
+# dropping them, their Google title + snippet is preserved for the LLM so they are
+# scored alongside the HH.ru candidates.
+_BLOCKED_HTML_BOARDS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+# Minimum real, whitespace-normalised detail (title + snippet) required to keep a
+# blocked-board snippet candidate; thinner stubs, plus any inactive or stale-year
+# snippet, are still dropped.
+MIN_SNIPPET_CHARS = 35
+# Marker flag: a candidate preserved from a search snippet (because its board
+# blocked enrichment) is still a real person, so it must survive
+# ``_prioritise_profiles`` alongside individual HH profiles instead of being
+# demoted to a droppable category/batch entry.
+SNIPPET_CANDIDATE_FLAG = "is_snippet_candidate"
 
 # --- Recency / zombie-resume filtering ----------------------------------------
 # A resume whose last activity/update year is older than
@@ -353,6 +367,18 @@ def is_listing_url(url: str) -> bool:
     return any(marker in path for marker in _LISTING_PATH_MARKERS)
 
 
+def _is_blocked_board(url: str) -> bool:
+    """True for Avito/SuperJob/Rabota/Zarplata — boards blocking HTML scraping.
+
+    These boards reject Render's US IP, so their individual candidates can never
+    be enriched; their Google title + snippet is preserved instead of dropped.
+    """
+    host = (urlparse(url or "").hostname or "").lower()
+    return any(
+        host == root or host.endswith("." + root) for root in _BLOCKED_HTML_BOARDS
+    )
+
+
 def _card_container(anchor: Any) -> Any:
     """Return the nearest plausible candidate-card container for an anchor."""
     node = anchor
@@ -473,17 +499,21 @@ def _prioritise_profiles(
     """Put genuine individual candidates first, category/batch URLs last.
 
     Individual profiles (``is_individual_url == True``) always come first so the
-    LLM sees real people before anything else. Unexpanded category/batch URLs are
-    pushed to the very end and dropped entirely once at least
-    ``MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION`` individual candidates exist — a paying
-    business wants vetted people, not search-page links.
+    LLM sees real people before anything else. A blocked-board snippet candidate
+    (``SNIPPET_CANDIDATE_FLAG``) is a real person too and is kept in the same
+    first-class group. Unexpanded category/batch URLs are pushed to the very end
+    and dropped entirely once at least ``MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION``
+    first-class candidates exist — a paying business wants vetted people, not
+    search-page links.
     """
-    individuals = [
-        c for c in resolved if is_individual_url(str(c.get("resume_url") or ""))
-    ]
-    others = [
-        c for c in resolved if not is_individual_url(str(c.get("resume_url") or ""))
-    ]
+
+    def _first_class(candidate: dict[str, Any]) -> bool:
+        return is_individual_url(str(candidate.get("resume_url") or "")) or bool(
+            candidate.get(SNIPPET_CANDIDATE_FLAG)
+        )
+
+    individuals = [c for c in resolved if _first_class(c)]
+    others = [c for c in resolved if not _first_class(c)]
     if len(individuals) >= MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION:
         return individuals
     return individuals + others
@@ -519,13 +549,16 @@ async def resolve_profiles(
       * a fetched listing page with no parseable cards → kept as a last-resort
         board batch entry;
       * a URL whose HTML fetch fails (403/timeout — Render's US IP is blocked by
-        HH/SuperJob) → never surfaced as a blind link: a category/listing URL is
-        always dropped and an individual stub is kept only when its title +
-        snippet carry at least MIN_ENRICHED_CHARS characters of real detail.
+        Avito/SuperJob/Rabota/Zarplata) → the candidate is NEVER dropped for that
+        reason: its Google title + snippet is preserved (when it carries at least
+        MIN_SNIPPET_CHARS of real detail) so the LLM still scores it alongside the
+        HH.ru candidates; for every other board a category/listing URL is always
+        dropped and an individual stub is kept only when its title + snippet carry
+        at least MIN_ENRICHED_CHARS characters of real detail.
 
     After enrichment every candidate is whitespace-normalised and re-checked for
     the "не ищет работу" marker and a stale (zombie) activity year, so a
-    failed-enrichment stub can never smuggle an inactive or 2020 profile through.
+    blocked-board snippet can never smuggle an inactive or 2020 profile through.
 
     One fetch per URL keeps listing expansion + enrichment to a single round trip,
     and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
@@ -561,20 +594,55 @@ async def resolve_profiles(
             page = None
 
         if page is None:
-            # HTML enrichment failed (Render's US IP is blocked by HH/SuperJob, or
-            # a timeout). Never hand the user a blind link: a category/listing URL
-            # is always dropped, and an individual stub is kept only when its
-            # whitespace-normalised title + snippet carry real candidate detail.
+            # HTML enrichment failed (Render's US IP is blocked by these boards,
+            # or a timeout).
             if trace:
                 trace.enrich_fail += 1
-            if is_listing_url(url) or _candidate_detail_chars(item) < MIN_ENRICHED_CHARS:
+            snippet = _normalise_activity_text(item.get("about"))
+            detail = _candidate_detail_chars(item)
+            if _is_blocked_board(url):
+                # Avito/SuperJob/Rabota/Zarplata block scraping, so the Google
+                # title + snippet is all that is left. NEVER drop the candidate
+                # for that reason: preserve it (when it carries at least
+                # MIN_SNIPPET_CHARS of real detail) so the LLM can still score it
+                # alongside the HH.ru candidates. Inactivity and stale years are
+                # enforced by the final safety net below.
+                if detail < MIN_SNIPPET_CHARS:
+                    if trace:
+                        trace.warn(
+                            "enrich",
+                            f"профиль недоступен, сниппет без деталей — пропущено: {url}",
+                        )
+                    continue
+                activity = extract_activity(
+                    " ".join(
+                        str(item.get(field) or "") for field in ("title", "about")
+                    )
+                )
+                item = {
+                    **item,
+                    "last_active_year": activity[0] if activity else None,
+                    SNIPPET_CANDIDATE_FLAG: True,
+                }
+                if snippet:
+                    item = {**item, "about": snippet}
+                if trace:
+                    trace.warn(
+                        "enrich",
+                        f"профиль недоступен, сохранён сниппет с площадки: {url}",
+                    )
+                _add(item)
+                continue
+            # Other boards: never hand the user a blind link — a category/listing
+            # URL is always dropped, and an individual stub is kept only when its
+            # whitespace-normalised title + snippet carry real candidate detail.
+            if is_listing_url(url) or detail < MIN_ENRICHED_CHARS:
                 if trace:
                     trace.warn(
                         "enrich",
                         f"профиль недоступен, сниппет без деталей — пропущено: {url}",
                     )
                 continue
-            snippet = _normalise_activity_text(item.get("about"))
             if snippet:
                 item = {**item, "about": snippet}
             if trace:
