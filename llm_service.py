@@ -133,10 +133,16 @@ _SCORE_SYSTEM_PROMPT = (
     "skills, tenure stability and local fit. "
     "If fewer than the requested number of genuinely relevant candidates exist, return only "
     "those you have (even a single one). "
-    "NEVER output a generic category or search-page card — any card whose title starts with "
-    "\"Подборка актуальных резюме\" or that points at a board listing/search URL — whenever "
-    "genuine individual candidate profiles are present: the hiring manager pays for vetted "
-    "people, not search links. "
+    "CATALOG/DIRECTORY RULE (STRICT, NON-NEGOTIABLE): NEVER score, include or output a "
+    "catalog/listing/directory page from ANY job board (hh.ru, avito.ru, superjob.ru, "
+    "careerist.ru, gorodrabot.ru, rabota.ru, zarplata.ru, profi.ru). Give score 1 and "
+    "exclude any item whose title, name or snippet starts with or contains \"Резюме в \", "
+    "\"Резюме на должность\", \"Свежие резюме\", \"Поиск резюме\", \"База резюме\", "
+    "\"Каталог резюме\", \"объявлений о резюме\", \"найдено резюме\" or \"Подборка актуальных "
+    "резюме\", and any URL that lacks a unique individual resume item ID (5+ digits or a "
+    "16+ hex hash) or points at /vakansii/, /vacancy/, /resume, /resumes, /example/, "
+    "search/catalog directories or Avito -ASgBAg category pages. A directory page is NEVER "
+    "a person: the hiring manager pays for vetted individual candidates, not search links. "
     "Reply with a single JSON object of the form "
     '{"candidates": [{"id": <id from the input>, "score": <integer 0-10>, '
     '"experience": "<1-2 sentence factual summary>", '
@@ -236,13 +242,28 @@ def is_overqualified(resume: dict[str, Any]) -> bool:
 
 
 _BANNED_RESUME_PATH_RE = re.compile(
-    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes/?$",
+    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes(?:/|$)|/resume/?$|/rezume/?$|"
+    r"/example/|/(?:search|catalog|directory|podborka)(?:/|$)",
     re.IGNORECASE,
+)
+# Global unique item ID required on EVERY individual resume URL (any board).
+_UNIQUE_ID_RE = re.compile(r"(?:\d{5,}|[0-9a-f]{16,})", re.IGNORECASE)
+# Global catalog/directory title stop-list (case-insensitive, ALL job boards).
+_CATALOG_TITLE_MARKERS = (
+    "резюме в ",
+    "резюме на должность",
+    "свежие резюме",
+    "поиск резюме",
+    "база резюме",
+    "каталог резюме",
+    "объявлений о резюме",
+    "найдено резюме",
+    "подборка актуальных резюме",
 )
 
 
 def _is_banned_resume_url(resume: dict[str, Any]) -> bool:
-    """True for /vakansii/ employer pages and bare /resumes directory URLs."""
+    """True for ANY catalog/listing/vacancy URL lacking a unique resume ID."""
     url = str(resume.get("resume_url") or "")
     if not url:
         return True
@@ -250,13 +271,23 @@ def _is_banned_resume_url(resume: dict[str, Any]) -> bool:
     path = (parsed.path or "").lower()
     if _BANNED_RESUME_PATH_RE.search(path):
         return True
+    if not _UNIQUE_ID_RE.search(path):
+        return True
     full = url.lower()
     if "avito.ru" in (parsed.hostname or "").lower():
+        if "-asgbag" in full:
+            return True
         if "/rezume" in path and ("?p=" in full or "&p=" in full):
             return True
-        if re.search(r"/rezume/?$", path):
-            return True
     return False
+
+
+def _is_catalog_resume(resume: dict[str, Any]) -> bool:
+    """True when title/name/snippet describes a catalog/listing page on ANY board."""
+    haystack = _normalise_ws(
+        " ".join(str(resume.get(field) or "") for field in ("title", "name", "about"))
+    ).lower()
+    return any(marker in haystack for marker in _CATALOG_TITLE_MARKERS)
 
 
 def _is_inactive(resume: dict[str, Any]) -> bool:
@@ -670,7 +701,9 @@ async def score_resumes(
     # city or in nearby towns within the same oblast/krai/republic.
     raw_resumes = [
         r for r in raw_resumes
-        if _is_geographically_valid(r, filters) and not _is_banned_resume_url(r)
+        if _is_geographically_valid(r, filters)
+        and not _is_banned_resume_url(r)
+        and not _is_catalog_resume(r)
     ]
     if not raw_resumes:
         return []

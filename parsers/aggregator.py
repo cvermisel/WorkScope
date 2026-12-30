@@ -136,6 +136,22 @@ _RESUME_PATH_RE = re.compile(
     r"(?:/resume/(?!(?:search|resumes|list|index)\b)|/rezume/(?!\?(?:$|[^0-9])|search\b|resumes\b|list\b|index\b)[A-Za-z0-9_\-]*_\d{7,}/?)",
     re.IGNORECASE,
 )
+# Global unique item ID required on EVERY individual resume URL (any board):
+# either 5+ consecutive digits or a 16+ character hex hash.
+_UNIQUE_ID_RE = re.compile(r"(?:\d{5,}|[0-9a-f]{16,})", re.IGNORECASE)
+_BARE_RESUME_TAIL_RE = re.compile(r"/resumes?/?(?:[?#].*)?$", re.IGNORECASE)
+# Catalog/directory title stop-list (case-insensitive, across ALL job boards).
+_CATALOG_TITLE_MARKERS = (
+    "резюме в ",
+    "резюме на должность",
+    "свежие резюме",
+    "поиск резюме",
+    "база резюме",
+    "каталог резюме",
+    "объявлений о резюме",
+    "найдено резюме",
+    "подборка актуальных резюме",
+)
 # Avito category/listing URLs carry base64 filter tokens (e.g. "-ASgBAg...").
 _AVITO_CATEGORY_TOKEN = "-asgbag"
 _AVITO_CARD_ID_RE = re.compile(r"/rezume/[^/]*_\d{7,}/?$", re.IGNORECASE)
@@ -231,16 +247,12 @@ def _is_inactive(*texts: Any) -> bool:
 
 
 def _is_category_result_text(*texts: Any) -> bool:
-    """True when a search-result title/snippet describes a category listing.
-
-    Avito category hits start with "Свежие резюме" or mention
-    "объявлений о резюме"; real individual resumes describe a person.
-    """
+    """True when a title/name/snippet describes a catalog/listing page on ANY board."""
     for text in texts:
         if not text:
             continue
         value = _normalise_activity_text(text).strip().lower()
-        if value.startswith("свежие резюме") or "объявлений о резюме" in value:
+        if any(marker in value for marker in _CATALOG_TITLE_MARKERS):
             return True
     return False
 
@@ -581,22 +593,28 @@ async def _fetch_page_html(
 
 
 _BANNED_URL_PATH_RE = re.compile(
-    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes/?$|/rezume/?$",
+    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes(?:/|$)|/resume/?$|/rezume/?$|"
+    r"/example/|/(?:search|catalog|directory|podborka)(?:/|$)",
     re.IGNORECASE,
 )
 
 
 def is_banned_listing_or_vacancy_url(url: str) -> bool:
-    """True for employer /vakansii/ pages, bare directories and Avito category URLs.
+    """True for ANY catalog/listing/vacancy URL lacking a unique resume ID.
 
-    Such URLs must be dropped BEFORE enrichment and BEFORE LLM scoring. Avito
-    category/listing URLs carry base64 filter tokens like "-ASgBAg..." and never
-    end with a numeric item ID (_\\d{7,}).
+    Applied globally across all boards BEFORE enrichment and BEFORE LLM scoring.
+    Rejects /example/ templates, /resume or /resumes tails, /vakansii/ and
+    /vacancy/ pages, search/catalog directories, Avito "-ASgBAg..." category URLs
+    and any URL without a unique numeric (5+ digits) or hex (16+ chars) item ID.
     """
     parsed = urlparse(url or "")
     path = (parsed.path or "").lower()
     full = (url or "").lower()
+    if "/example/" in path or _BARE_RESUME_TAIL_RE.search(path):
+        return True
     if _BANNED_URL_PATH_RE.search(path):
+        return True
+    if not _UNIQUE_ID_RE.search(path):
         return True
     if "avito.ru" in (parsed.hostname or "").lower():
         if _AVITO_CATEGORY_TOKEN in full:
@@ -609,10 +627,14 @@ def is_banned_listing_or_vacancy_url(url: str) -> bool:
 
 
 def is_individual_url(url: str) -> bool:
-    """True when the URL points at a single resume (``/resume/<id>`` or Avito card)."""
+    """True only for an individual resume URL with a unique item ID (any board)."""
+    parsed = urlparse(url or "")
+    path = (parsed.path or "").lower()
+    if not path or "/example/" in path or _BARE_RESUME_TAIL_RE.search(path):
+        return False
     if is_banned_listing_or_vacancy_url(url):
         return False
-    return bool(_RESUME_PATH_RE.search(urlparse(url or "").path))
+    return bool(_UNIQUE_ID_RE.search(path))
 
 
 def is_listing_url(url: str) -> bool:
@@ -651,7 +673,12 @@ def parse_listing_cards(html: str, base_url: str) -> list[dict[str, Any]]:
 
     for anchor in soup.find_all("a", href=True):
         href = anchor["href"]
-        if not _RESUME_PATH_RE.search(urlparse(href).path):
+        href_path = urlparse(href).path.lower()
+        if (
+            "/example/" in href_path
+            or not _UNIQUE_ID_RE.search(href_path)
+            or not _RESUME_PATH_RE.search(href_path)
+        ):
             continue
         url = urljoin(base_url, href).split("?")[0].split("#")[0]
         if not url or url in seen:
@@ -806,13 +833,22 @@ async def resolve_profiles(
     and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
     """
     trace = diagnostics.get_trace()
+    raw_items = items[:MAX_RAW_PROFILES]
+    # Source catalog/listing URLs must NEVER survive expansion as candidates.
+    batch_source_urls = {
+        str(item.get("resume_url") or "")
+        for item in raw_items
+        if not is_individual_url(str(item.get("resume_url") or ""))
+    }
     targets = [
         item
-        for item in items[:MAX_RAW_PROFILES]
+        for item in raw_items
         if item.get("resume_url")
         and not is_banned_listing_or_vacancy_url(str(item["resume_url"]))
         and not is_listing_url(str(item["resume_url"]))
-        and not _is_category_result_text(item.get("title"), item.get("about"))
+        and not _is_category_result_text(
+            item.get("title"), item.get("name"), item.get("about")
+        )
         and _is_geographically_valid(item, filters)
     ]
     if not targets:
@@ -835,9 +871,12 @@ async def resolve_profiles(
         if (
             not url
             or url in seen
+            or str(url) in batch_source_urls
             or is_banned_listing_or_vacancy_url(str(url))
             or is_listing_url(str(url))
-            or _is_category_result_text(candidate.get("title"), candidate.get("about"))
+            or _is_category_result_text(
+                candidate.get("title"), candidate.get("name"), candidate.get("about")
+            )
         ):
             return
         seen.add(url)
@@ -965,9 +1004,12 @@ async def resolve_profiles(
     resolved = [
         c
         for c in resolved
-        if not is_banned_listing_or_vacancy_url(str(c.get("resume_url") or ""))
+        if str(c.get("resume_url") or "") not in batch_source_urls
+        and not is_banned_listing_or_vacancy_url(str(c.get("resume_url") or ""))
         and not is_listing_url(str(c.get("resume_url") or ""))
-        and not _is_category_result_text(c.get("title"), c.get("about"))
+        and not _is_category_result_text(
+            c.get("title"), c.get("name"), c.get("about")
+        )
         and _is_geographically_valid(c, filters)
     ]
     if trace and len(resolved) < before_geo:

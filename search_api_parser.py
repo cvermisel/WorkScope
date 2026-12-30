@@ -98,9 +98,22 @@ _EMPLOYER_PATH_MARKERS = ("/vakansii/", "/vacancy/", "/vacancies/")
 # real individual resumes always end with a numeric item ID (_\d{7,}).
 _AVITO_CATEGORY_TOKEN = "-asgbag"
 _AVITO_CARD_ID_RE = re.compile(r"/rezume/[^/]*_\d{7,}/?$", re.IGNORECASE)
-# Search-index titles/snippets that describe a category listing, not a person.
-_CATEGORY_TEXT_PREFIXES = ("свежие резюме",)
-_CATEGORY_TEXT_MARKERS = ("объявлений о резюме",)
+# Global unique item ID required on EVERY individual resume URL (any board):
+# either 5+ consecutive digits or a 16+ character hex hash.
+_UNIQUE_ID_RE = re.compile(r"(?:\d{5,}|[0-9a-f]{16,})", re.IGNORECASE)
+_BARE_RESUME_TAIL_RE = re.compile(r"/resumes?/?(?:[?#].*)?$", re.IGNORECASE)
+# Global catalog/directory title stop-list (case-insensitive, ALL job boards).
+_CATALOG_TITLE_MARKERS = (
+    "резюме в ",
+    "резюме на должность",
+    "свежие резюме",
+    "поиск резюме",
+    "база резюме",
+    "каталог резюме",
+    "объявлений о резюме",
+    "найдено резюме",
+    "подборка актуальных резюме",
+)
 
 
 def _board_root_for(host: str) -> Optional[str]:
@@ -125,14 +138,12 @@ def _looks_like_resume(title: Optional[str], snippet: Optional[str]) -> bool:
 
 
 def _is_category_text(*texts: Optional[str]) -> bool:
-    """True when a title/snippet starts with 'Свежие резюме' or mentions 'объявлений о резюме'."""
+    """True when a title/snippet describes a catalog/listing page on ANY board."""
     for text in texts:
         if not text:
             continue
         value = str(text).strip().lower()
-        if value.startswith(_CATEGORY_TEXT_PREFIXES) or any(
-            m in value for m in _CATEGORY_TEXT_MARKERS
-        ):
+        if any(m in value for m in _CATALOG_TITLE_MARKERS):
             return True
     return False
 
@@ -181,13 +192,15 @@ def _is_relevant(
 ) -> bool:
     """Accept real candidate resumes, never category/directory or vacancy pages.
 
-    Hard bans (checked before any accept logic):
-    - any URL containing /vakansii/ (employer vacancy pages/listings)
-    - any URL that is a bare /resumes directory/category page (no individual id)
+    Hard bans (checked before any accept logic, across ALL boards):
+    - any URL without a unique item ID in its path (5+ digits or 16+ hex chars)
+    - /example/ template URLs, /resume or /resumes tails, /vakansii/ and
+      /vacancy/ pages, search/catalog directories
     - Avito pagination/category URLs (?p=, -ASgBAg base64 filters, or no trailing
       numeric item ID _\\d{7,})
-    - title/snippet starting with "Свежие резюме" or containing
-      "объявлений о резюме"
+    - catalog/listing title/snippet markers ("Резюме в ", "Свежие резюме",
+      "Поиск резюме", "База резюме", "Каталог резюме", "объявлений о резюме",
+      "найдено резюме", ...)
 
     HH URLs must point to an individual resume (or at least not a banned listing).
     Non-HH boards are accepted based on resume-like text evidence in title/snippet.
@@ -203,12 +216,17 @@ def _is_relevant(
     combined = f"{title or ''} {snippet or ''}".strip().lower()
     if _is_category_text(title, snippet):
         return False
-
-    # Hard global bans: vacancy pages and bare listing directories.
-    if "/vakansii/" in path:
+    if "/example/" in path or _BARE_RESUME_TAIL_RE.search(path):
         return False
-    # Bare /resumes directory (category/listing) - no individual resume id.
-    if re.search(r"/resumes/?(?:$|[?#])", path):
+    if not _UNIQUE_ID_RE.search(path):
+        return False
+
+    # Hard global bans: vacancy pages and catalog/listing directories.
+    if "/vakansii/" in path or re.search(r"/vacanc(?:y|ies)(?:/|$)", path):
+        return False
+    if re.search(
+        r"/resumes(?:/|$)|/(?:search|catalog|directory|podborka)(?:/|$)", path
+    ):
         return False
     # Avito: only individual resume cards like /<city>/rezume/<slug>_<id>
     if _host_matches(host, "avito.ru"):
