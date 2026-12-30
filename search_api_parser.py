@@ -94,6 +94,13 @@ _RESUME_TEXT_MARKERS = ("резюме", "ищу работу", "опыт")
 _EMPLOYER_AD_MARKERS = ("требуется", "вакансия компании")
 # URL-path equivalents used when no title/snippet text is available at all.
 _EMPLOYER_PATH_MARKERS = ("/vakansii/", "/vacancy/", "/vacancies/")
+# Avito category/listing URLs carry base64 filter tokens like "-ASgBAg..." while
+# real individual resumes always end with a numeric item ID (_\d{7,}).
+_AVITO_CATEGORY_TOKEN = "-asgbag"
+_AVITO_CARD_ID_RE = re.compile(r"/rezume/[^/]*_\d{7,}/?$", re.IGNORECASE)
+# Search-index titles/snippets that describe a category listing, not a person.
+_CATEGORY_TEXT_PREFIXES = ("свежие резюме",)
+_CATEGORY_TEXT_MARKERS = ("объявлений о резюме",)
 
 
 def _board_root_for(host: str) -> Optional[str]:
@@ -115,6 +122,19 @@ def _looks_like_resume(title: Optional[str], snippet: Optional[str]) -> bool:
     if any(marker in text for marker in _EMPLOYER_AD_MARKERS):
         return False
     return any(marker in text for marker in _RESUME_TEXT_MARKERS)
+
+
+def _is_category_text(*texts: Optional[str]) -> bool:
+    """True when a title/snippet starts with 'Свежие резюме' or mentions 'объявлений о резюме'."""
+    for text in texts:
+        if not text:
+            continue
+        value = str(text).strip().lower()
+        if value.startswith(_CATEGORY_TEXT_PREFIXES) or any(
+            m in value for m in _CATEGORY_TEXT_MARKERS
+        ):
+            return True
+    return False
 
 
 def _role_text(filters: dict[str, Any]) -> str:
@@ -164,7 +184,10 @@ def _is_relevant(
     Hard bans (checked before any accept logic):
     - any URL containing /vakansii/ (employer vacancy pages/listings)
     - any URL that is a bare /resumes directory/category page (no individual id)
-    - Avito pagination/listing URLs (?p=, /rezume without an individual card path)
+    - Avito pagination/category URLs (?p=, -ASgBAg base64 filters, or no trailing
+      numeric item ID _\\d{7,})
+    - title/snippet starting with "Свежие резюме" or containing
+      "объявлений о резюме"
 
     HH URLs must point to an individual resume (or at least not a banned listing).
     Non-HH boards are accepted based on resume-like text evidence in title/snippet.
@@ -175,6 +198,10 @@ def _is_relevant(
     full = (url or "").lower()
     root = _board_root_for(host)
     if root is None:
+        return False
+
+    combined = f"{title or ''} {snippet or ''}".strip().lower()
+    if _is_category_text(title, snippet):
         return False
 
     # Hard global bans: vacancy pages and bare listing directories.
@@ -192,12 +219,12 @@ def _is_relevant(
             # Reject bare /rezume or /rezume/ listing roots (category pages)
             if re.search(r"/rezume/?$", path):
                 return False
-            # Accept individual resume card paths like /<city>/rezume/<slug>_<id>
-            if re.search(r"/rezume/[\w\-]{3,}", path):
-                # Still reject explicit employer-ad title/snippet markers
-                text = f"{title or ''} {snippet or ''}".lower()
-                return not any(m in text for m in _EMPLOYER_AD_MARKERS)
-            return False
+            # Reject category URLs with base64 filter tokens (e.g. -ASgBAg...)
+            # and any path that does not end with a numeric item ID (_\d{7,}).
+            if _AVITO_CATEGORY_TOKEN in full or not _AVITO_CARD_ID_RE.search(path):
+                return False
+            # Still reject explicit employer-ad title/snippet markers
+            return not any(m in combined for m in _EMPLOYER_AD_MARKERS)
         # Non-resume Avito pages are not candidate resume cards.
         return False
 

@@ -131,10 +131,14 @@ _DATED_ACTIVITY_RE = re.compile(
 # silently dropped just because it points at a listing.
 _RESUME_PATH_RE = re.compile(
     # Individual resume pages: /resume/<id> (hh, superjob, etc.) or Avito
-    # /<city>/rezume/<slug> (never bare /rezume, search, list, etc.).
-    r"(?:/resume/(?!(?:search|resumes|list|index)\b)|/rezume/(?!\?(?:$|[^0-9])|search\b|resumes\b|list\b|index\b)[A-Za-z0-9_\-]{3,})",
+    # /<city>/rezume/<slug>_<numeric_id> (never bare /rezume, category filters
+    # like -ASgBAg..., search, list, etc.).
+    r"(?:/resume/(?!(?:search|resumes|list|index)\b)|/rezume/(?!\?(?:$|[^0-9])|search\b|resumes\b|list\b|index\b)[A-Za-z0-9_\-]*_\d{7,}/?)",
     re.IGNORECASE,
 )
+# Avito category/listing URLs carry base64 filter tokens (e.g. "-ASgBAg...").
+_AVITO_CATEGORY_TOKEN = "-asgbag"
+_AVITO_CARD_ID_RE = re.compile(r"/rezume/[^/]*_\d{7,}/?$", re.IGNORECASE)
 _AGE_RE = re.compile(r"(\d{2})\s*(?:год|года|лет)")
 _SALARY_RE = re.compile(r"(\d[\d\s\u00a0]{2,})\s*(?:₽|руб)", re.IGNORECASE)
 _EXPERIENCE_RE = re.compile(
@@ -224,6 +228,21 @@ def _is_inactive(*texts: Any) -> bool:
     return any(
         _INACTIVE_MARKER in _normalise_activity_text(t).lower() for t in texts if t
     )
+
+
+def _is_category_result_text(*texts: Any) -> bool:
+    """True when a search-result title/snippet describes a category listing.
+
+    Avito category hits start with "Свежие резюме" or mention
+    "объявлений о резюме"; real individual resumes describe a person.
+    """
+    for text in texts:
+        if not text:
+            continue
+        value = _normalise_activity_text(text).strip().lower()
+        if value.startswith("свежие резюме") or "объявлений о резюме" in value:
+            return True
+    return False
 
 
 def _candidate_detail_chars(item: dict[str, Any]) -> int:
@@ -568,17 +587,23 @@ _BANNED_URL_PATH_RE = re.compile(
 
 
 def is_banned_listing_or_vacancy_url(url: str) -> bool:
-    """True for employer /vakansii/ pages and bare /resumes or /rezume directories.
+    """True for employer /vakansii/ pages, bare directories and Avito category URLs.
 
-    Such URLs must be dropped BEFORE enrichment and BEFORE LLM scoring.
+    Such URLs must be dropped BEFORE enrichment and BEFORE LLM scoring. Avito
+    category/listing URLs carry base64 filter tokens like "-ASgBAg..." and never
+    end with a numeric item ID (_\\d{7,}).
     """
     parsed = urlparse(url or "")
     path = (parsed.path or "").lower()
     full = (url or "").lower()
     if _BANNED_URL_PATH_RE.search(path):
         return True
-    if "avito.ru" in (parsed.hostname or "").lower() and ("?p=" in full or "&p=" in full):
-        if "/rezume" in path:
+    if "avito.ru" in (parsed.hostname or "").lower():
+        if _AVITO_CATEGORY_TOKEN in full:
+            return True
+        if ("?p=" in full or "&p=" in full) and "/rezume" in path:
+            return True
+        if "/rezume" in path and not _AVITO_CARD_ID_RE.search(path):
             return True
     return False
 
@@ -787,6 +812,7 @@ async def resolve_profiles(
         if item.get("resume_url")
         and not is_banned_listing_or_vacancy_url(str(item["resume_url"]))
         and not is_listing_url(str(item["resume_url"]))
+        and not _is_category_result_text(item.get("title"), item.get("about"))
         and _is_geographically_valid(item, filters)
     ]
     if not targets:
@@ -811,6 +837,7 @@ async def resolve_profiles(
             or url in seen
             or is_banned_listing_or_vacancy_url(str(url))
             or is_listing_url(str(url))
+            or _is_category_result_text(candidate.get("title"), candidate.get("about"))
         ):
             return
         seen.add(url)
@@ -940,6 +967,7 @@ async def resolve_profiles(
         for c in resolved
         if not is_banned_listing_or_vacancy_url(str(c.get("resume_url") or ""))
         and not is_listing_url(str(c.get("resume_url") or ""))
+        and not _is_category_result_text(c.get("title"), c.get("about"))
         and _is_geographically_valid(c, filters)
     ]
     if trace and len(resolved) < before_geo:
