@@ -15,6 +15,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
 from aiohttp import web
 
 import db
@@ -63,6 +64,11 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.include_router(router)
+
+    # Register the persistent Telegram menu button shown next to the chat input.
+    await bot.set_my_commands(
+        [BotCommand(command="start", description="Открыть главное меню")]
+    )
 
     try:
         await asyncio.gather(

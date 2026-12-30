@@ -69,6 +69,12 @@ for _admin in os.getenv("ADMIN_IDS", "").split(","):
     if _admin.isdigit():
         ADMIN_IDS.add(int(_admin))
 
+# --- Support chat (admin receives user questions and replies via Telegram) ---
+# Falls back to the first built-in admin ID so support works even if unset.
+ADMIN_CHAT_ID: str = (
+    os.getenv("ADMIN_CHAT_ID", "").strip() or str(next(iter(ADMIN_IDS)))
+)
+
 # --- Business rules ---
 DEFAULT_FREE_SEARCHES: int = 2
 SUBSCRIPTION_PRICE_RUB: int = 199

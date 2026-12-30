@@ -18,12 +18,20 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
 
 import db
 import diagnostics
-from config import ADMIN_IDS, DAILY_SEARCH_LIMIT, MAX_CANDIDATES, SUBSCRIPTION_PRICE_RUB
+from config import (
+    ADMIN_CHAT_ID,
+    ADMIN_IDS,
+    DAILY_SEARCH_LIMIT,
+    MAX_CANDIDATES,
+    SUBSCRIPTION_PRICE_RUB,
+)
 from parsers import aggregator
 from parsers.common import source_badge
 
@@ -39,6 +47,15 @@ class SearchStates(StatesGroup):
     waiting_role = State()
     waiting_experience = State()
     waiting_salary = State()
+
+
+class SupportStates(StatesGroup):
+    """Lightweight FSM state for the two-way support flow."""
+
+    waiting_support_message = State()
+
+
+MAIN_MENU_BUTTON = "🏠 Главное меню"
 
 
 CITY_QUESTION = (
@@ -63,7 +80,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     """Main menu shown after /start and on 'Back' navigation."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🎯 Найти кадры", callback_data="search_start")],
+            [InlineKeyboardButton(text="🔎 Найти кадры", callback_data="search_start")],
             [
                 InlineKeyboardButton(
                     text=f"💎 Подписка ({SUBSCRIPTION_PRICE_RUB} ₽/мес)",
@@ -76,7 +93,17 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                     callback_data="referral_info",
                 )
             ],
+            [InlineKeyboardButton(text="🆘 Поддержка", callback_data="support_start")],
         ]
+    )
+
+
+def persistent_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Single persistent bottom button that opens /start from anywhere."""
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=MAIN_MENU_BUTTON)]],
+        resize_keyboard=True,
+        is_persistent=True,
     )
 
 
@@ -165,10 +192,32 @@ def welcome_text(free_searches_left: int, unlimited: bool = False) -> str:
     else:
         status = f"🎁 Доступно бесплатных поисков: <b>{free_searches_left}</b>"
     return (
-        "🔭 <b>WorkScope</b> — прицельный поиск сильных кадров для вашего бизнеса.\n\n"
-        "Мы автоматически сканируем площадки, отсеиваем 95% неподходящих анкет "
-        "и приносим только лучших кандидатов за 1 минуту.\n\n"
+        "🔭 <b>WorkScope</b> — живые кадры для малого бизнеса: "
+        "кафе, пункты выдачи, автосервисы и магазины.\n\n"
+        "За <b>20 секунд</b> находим <b>4 актуальных локальных кандидатов</b> "
+        "на HH.ru, SuperJob и Авито — без бесконечного просмотра анкет.\n\n"
+        "ИИ отсеивает неподходящих и показывает, кого звать на собеседование первым.\n"
+        "🎁 <b>1 бесплатный демо-поиск в подарок при старте.</b>\n\n"
         f"{status}"
+    )
+
+
+async def _show_start(message: Message, user_id: int) -> None:
+    """Render the /start welcome screen with inline buttons and persistent menu.
+
+    Telegram allows only one keyboard type per message, so the inline buttons and
+    the persistent bottom button are sent as two companion messages.
+    """
+    user = await db.get_user(user_id)
+    free_left = user["free_searches_left"] if user else 0
+    await message.answer(
+        welcome_text(free_left, unlimited=user_id in ADMIN_IDS),
+        reply_markup=main_menu_keyboard(),
+    )
+    await message.answer(
+        "👇 Кнопка «🏠 Главное меню» всегда доступна внизу — "
+        "нажмите её, чтобы вернуться сюда из любого шага.",
+        reply_markup=persistent_menu_keyboard(),
     )
 
 
@@ -197,23 +246,100 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
             # Re-read so the welcome reflects the up-to-date balance of new user.
             user = await db.get_user(user_id) or user
 
-    await message.answer(
-        welcome_text(user["free_searches_left"], unlimited=user_id in ADMIN_IDS),
-        reply_markup=main_menu_keyboard(),
-    )
+    await _show_start(message, user_id)
+
+
+@router.message(F.text == MAIN_MENU_BUTTON)
+async def persistent_main_menu(message: Message, state: FSMContext) -> None:
+    """Cancel any active FSM state and reopen the /start screen."""
+    await state.clear()
+    await _show_start(message, message.from_user.id)
 
 
 @router.callback_query(F.data == "main_menu")
 async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
     """Return to the main menu and reset any pending FSM state."""
     await state.clear()
-    user = await db.get_user(callback.from_user.id)
-    free_left = user["free_searches_left"] if user else 0
+    await _show_start(callback.message, callback.from_user.id)
+    await callback.answer()
+
+
+# --- Support (two-way via ADMIN_CHAT_ID reply) ----------------------------------
+
+
+@router.callback_query(F.data == "support_start")
+async def cb_support_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Ask the user for a single support message."""
+    await state.set_state(SupportStates.waiting_support_message)
     await callback.message.answer(
-        welcome_text(free_left, unlimited=callback.from_user.id in ADMIN_IDS),
-        reply_markup=main_menu_keyboard(),
+        "🆘 <b>Поддержка WorkScope</b>\n\n"
+        "Напишите ваш вопрос или предложение одним сообщением — "
+        "мы ответим вам прямо здесь в боте.",
+        reply_markup=cancel_keyboard(),
     )
     await callback.answer()
+
+
+@router.message(SupportStates.waiting_support_message, F.text)
+async def support_message_text(
+    message: Message, state: FSMContext, bot: Bot
+) -> None:
+    """Forward a user's support message to the admin and return to /start."""
+    text = (message.text or "").strip()
+    if text == MAIN_MENU_BUTTON:  # handled by persistent_main_menu above
+        return
+    if not text:
+        return
+
+    user = message.from_user
+    user_id = user.id
+    full_name = escape(user.full_name, quote=False)
+    username = escape(f"@{user.username}", quote=False) if user.username else "—"
+    admin_text = (
+        f"[SUPPORT_USER_ID:{user_id}]\n"
+        "🆘 <b>Новое обращение в поддержку</b>\n"
+        f"👤 Имя: {full_name}\n"
+        f"🔗 Username: {username}\n"
+        f"💬 Сообщение:\n{escape(text, quote=False)}"
+    )
+    await bot.send_message(ADMIN_CHAT_ID, admin_text)
+
+    await state.clear()
+    await message.answer(
+        "✅ Сообщение отправлено в поддержку! Ответ придёт прямо в этот чат."
+    )
+    await _show_start(message, user_id)
+
+
+@router.message(SupportStates.waiting_support_message, ~F.text)
+async def support_message_non_text(message: Message) -> None:
+    """Nudge the user when a non-text message arrives in the support state."""
+    await message.answer(
+        "Пожалуйста, напишите вопрос текстом одним сообщением — "
+        "мы ответим вам прямо здесь в боте.",
+        reply_markup=cancel_keyboard(),
+    )
+
+
+@router.message(F.reply_to_message, F.text)
+async def admin_support_reply(message: Message, bot: Bot) -> None:
+    """Reply to a [SUPPORT_USER_ID:...] bot message to answer that user."""
+    if str(message.chat.id) != str(ADMIN_CHAT_ID):
+        return
+    replied = message.reply_to_message
+    source_text = (replied.text or replied.caption or "") if replied else ""
+    match = re.search(r"\[SUPPORT_USER_ID:(\d+)\]", source_text)
+    if not match:
+        return
+    reply_text = (message.text or "").strip()
+    if not reply_text:
+        return
+
+    await bot.send_message(
+        int(match.group(1)),
+        f"💬 Ответ поддержки:\n\n{escape(reply_text, quote=False)}",
+    )
+    await message.answer("✅ Ответ отправлен пользователю.")
 
 
 # --- Search flow ---------------------------------------------------------------
