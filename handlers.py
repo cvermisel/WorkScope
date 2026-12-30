@@ -214,11 +214,7 @@ async def _show_start(message: Message, user_id: int) -> None:
         welcome_text(free_left, unlimited=user_id in ADMIN_IDS),
         reply_markup=main_menu_keyboard(),
     )
-    await message.answer(
-        "👇 Кнопка «🏠 Главное меню» всегда доступна внизу — "
-        "нажмите её, чтобы вернуться сюда из любого шага.",
-        reply_markup=persistent_menu_keyboard(),
-    )
+    await message.answer("🏠", reply_markup=persistent_menu_keyboard())
 
 
 # --- /start --------------------------------------------------------------------
