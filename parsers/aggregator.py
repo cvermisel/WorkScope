@@ -66,14 +66,25 @@ BOARD_BATCH_SCORE = 6
 # normalised candidate detail before it may be shown; thinner stubs are dropped
 # rather than exposed as a blind link.
 MIN_ENRICHED_CHARS = 80
-# Avito, SuperJob, Rabota.ru and Zarplata.ru aggressively block direct HTML
-# scraping from Render's US IP ("профиль недоступен"), so a failed fetch there
-# says nothing about the candidate's quality. Their genuine Google resume snippets
-# are preserved with a much lower bar — at least this many characters — so these
-# boards never silently drop their whole yield while HH.ru profiles enrich fine.
-BLOCKED_BOARD_MIN_SNIPPET_CHARS = 35
+# Avito, SuperJob, Rabota.ru, Zarplata.ru, GorodRabot, Careerist and Profi.ru
+# aggressively block direct HTML scraping from Render's US IP ("профиль
+# недоступен"), so a failed fetch there says nothing about the candidate's
+# quality. Their genuine Google resume snippets are preserved with a much lower
+# bar — at least this many characters — so these boards never silently drop
+# their whole yield (valid profiles such as ``avito.ru/.../rezume/...`` with a
+# short title must never be discarded as "сниппет без деталей") while HH.ru
+# profiles enrich fine.
+BLOCKED_BOARD_MIN_SNIPPET_CHARS = 15
 # Root domains of the boards known to block direct HTML fetching from cloud IPs.
-_BLOCKED_BOARD_ROOTS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+_BLOCKED_BOARD_ROOTS = (
+    "avito.ru",
+    "superjob.ru",
+    "rabota.ru",
+    "zarplata.ru",
+    "gorodrabot.ru",
+    "careerist.ru",
+    "profi.ru",
+)
 
 # --- Recency / zombie-resume filtering ----------------------------------------
 # A resume whose last activity/update year is older than
@@ -215,9 +226,10 @@ def _candidate_detail_chars(item: dict[str, Any]) -> int:
 
 
 def _is_blocked_board_url(url: str) -> bool:
-    """True for Avito / SuperJob / Rabota.ru / Zarplata.ru URLs (any subdomain).
+    """True for Avito / SuperJob / Rabota.ru / Zarplata.ru / GorodRabot /
+    Careerist / Profi.ru URLs (any subdomain).
 
-    These four boards block direct HTML scraping from Render's US IP, so a failed
+    These boards block direct HTML scraping from Render's US IP, so a failed
     profile fetch there is expected and must never drop the candidate as long as
     its Google title + snippet look like a genuine resume.
     """
@@ -258,7 +270,7 @@ def _snippet_has_stale_year(text: Any) -> bool:
         r"[^0-9]{0,16}(?:\d{1,2}\.\d{1,2}\.)?(20\d{2})",
         normalized,
     ):
-        if int(match.group(1)) < cutoff:
+        if int(match.group(2)) < cutoff:
             return True
     return False
 
@@ -268,7 +280,8 @@ def _stub_survives_failed_enrichment(item: dict[str, Any]) -> bool:
 
     * listing/category URLs are still dropped (never a blind listing link);
     * inactive candidates ("не ищет работу") are dropped everywhere;
-    * for the four boards that block direct HTML (Avito/SuperJob/Rabota/Zarplata)
+    * for the blocked non-HH boards (Avito/SuperJob/Rabota/Zarplata/GorodRabot/
+      Careerist/Profi)
       the Google title + snippet is preserved whenever it carries at least
       ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and shows no stale activity
       year — these candidates would otherwise ALL vanish because their pages can
@@ -605,9 +618,10 @@ async def resolve_profiles(
       * a fetched listing page with no parseable cards → kept as a last-resort
         board batch entry;
       * a URL whose HTML fetch fails (403/timeout — Render's US IP is blocked by
-        HH) → a category/listing URL is always dropped; for the four boards that
+        HH) → a category/listing URL is always dropped; for the boards that
         block direct scraping from cloud IPs (Avito/SuperJob/Rabota.ru/
-        Zarplata.ru) the candidate is NEVER dropped — its Google title + snippet
+        Zarplata.ru/GorodRabot/Careerist/Profi.ru) the candidate is NEVER
+        dropped — its Google title + snippet
         are preserved (>= BLOCKED_BOARD_MIN_SNIPPET_CHARS characters, no "не
         ищет работу" marker, no stale activity year) so llm_service can score it
         alongside HH.ru candidates; other boards keep the stricter
@@ -652,11 +666,13 @@ async def resolve_profiles(
 
         if page is None:
             # HTML enrichment failed (Render's US IP is blocked by HH, or a
-            # timeout). A category/listing URL is always dropped. For the four
+            # timeout). A category/listing URL is always dropped. For the
             # boards that block direct scraping from cloud IPs (Avito/SuperJob/
-            # Rabota.ru/Zarplata.ru) the candidate is NEVER dropped: its Google
+            # Rabota.ru/Zarplata.ru/GorodRabot/Careerist/Profi.ru) the candidate
+            # is NEVER dropped: its Google
             # title + snippet are preserved so llm_service can still score it
-            # alongside HH.ru candidates (>= 35 chars, not "не ищет работу", no
+            # alongside HH.ru candidates (>= BLOCKED_BOARD_MIN_SNIPPET_CHARS,
+            # not "не ищет работу", no
             # stale activity year). Other boards keep the stricter detail bar.
             if trace:
                 trace.enrich_fail += 1

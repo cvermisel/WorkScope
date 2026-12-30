@@ -11,7 +11,7 @@ No individual profile page is fetched here: the aggregator enriches the top
 profiles concurrently, so this parser returns its deduplicated results as soon
 as the concurrent search requests finish.
 
-The three Serper queries use plain natural-language keywords — no ``site:`` or
+The four Serper queries use plain natural-language keywords — no ``site:`` or
 ``/`` operators, no quoted ``-"..."`` negative operators and no ``tbs`` field, all
 of which free Serper accounts reject ("Query pattern not allowed for free
 accounts"). The request is kept in the minimal, standard API format (``X-API-KEY``
@@ -19,14 +19,14 @@ plus ``Content-Type`` headers, a JSON body with ``q``/``gl``/``hl``/``num``) tha
 already returned ``HTTP 200``. Each query asks for up to ``num=25`` results so the
 depth of the crawl never bottlenecks the yield. Recency and inactivity are
 therefore enforced in Python, not at query time: ``_is_relevant`` keeps real
-candidate resumes — for Avito/SuperJob/Rabota/Zarplata any result whose Google
-title/snippet mentions "резюме", "ищу работу" or "опыт" is accepted even when the
-URL path lacks "/resume/" (Avito profiles live under "/predlozheniya_uslug/" or
-category paths) — and drops category/directory pages and employer vacancies
-("требуется", "вакансия компании"), while the aggregator and ``llm_service`` drop
-closed ("не ищет работу") resumes, stale zombies older than
-``current_year - 1`` and unverified category stubs. Together the queries cover all
-five supported boards. Any non-200 response body is logged verbatim so the exact
+candidate resumes — for Avito/SuperJob/Rabota/Zarplata/GorodRabot/Careerist/Profi
+any result whose Google title/snippet mentions "резюме", "ищу работу" or "опыт"
+is accepted even when the URL path lacks "/resume/" (Avito profiles live under
+"/predlozheniya_uslug/" or category paths) — and drops category/directory pages
+and employer vacancies ("требуется", "вакансия компании"), while the aggregator
+and ``llm_service`` drop closed ("не ищет работу") resumes, stale zombies older
+than ``current_year - 1`` and unverified category stubs. Together the queries
+cover every supported board. Any non-200 response body is logged verbatim so the exact
 reason for a 400/403 is immediately visible in the production logs.
 """
 
@@ -52,14 +52,34 @@ DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 # candidates per board before Python-side relevance filtering trims the set).
 SERPER_NUM = 25
 
-# Root domains of the five supported job boards (regional subdomains included).
-_BOARD_ROOTS = ("hh.ru", "avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
-# The four non-HH boards whose genuine resume pages rarely live under a
+# Root domains of all supported job / specialist boards (regional subdomains
+# included): the original five plus the additional Russian resume & specialist
+# sources gorodrabot.ru, careerist.ru and profi.ru targeted by query 4.
+_BOARD_ROOTS = (
+    "hh.ru",
+    "avito.ru",
+    "superjob.ru",
+    "rabota.ru",
+    "zarplata.ru",
+    "gorodrabot.ru",
+    "careerist.ru",
+    "profi.ru",
+)
+# Every non-HH board whose genuine resume/specialist pages rarely live under a
 # ``/resume/`` URL path: Avito profiles sit under ``/predlozheniya_uslug/`` or
-# plain category paths, SuperJob/Rabota/Zarplata use other id schemes too. For
-# these boards relevance is decided by the Google title/snippet text, never by
-# the URL path alone.
-_NON_HH_BOARD_ROOTS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+# plain category paths, SuperJob/Rabota/Zarplata use other id schemes too, and
+# GorodRabot/Careerist/Profi host candidate profiles under their own listing
+# paths. For these boards relevance is decided by the Google title/snippet text,
+# never by the URL path alone.
+_NON_HH_BOARD_ROOTS = (
+    "avito.ru",
+    "superjob.ru",
+    "rabota.ru",
+    "zarplata.ru",
+    "gorodrabot.ru",
+    "careerist.ru",
+    "profi.ru",
+)
 # Category/directory and employer pages on hh.ru — always dropped so Serper only
 # ever surfaces actual candidate resumes (``/resume/<id>``, ``/rezume/``).
 _EXCLUDED_PATH_MARKERS = (
@@ -118,6 +138,8 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
       * Query 2 (Avito): ``{role} {city} резюме авито``
       * Query 3 (SuperJob + Rabota + Zarplata):
         ``{role} {city} резюме superjob работа зарплата``
+      * Query 4 (GorodRabot + Careerist + Profi):
+        ``{role} {city} резюме городработ карьерист профи``
 
     Category/directory URLs are dropped in Python by ``_is_relevant``. Each entry
     is ``(query, num)``.
@@ -128,6 +150,7 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
         f"{role} {city} резюме hh",
         f"{role} {city} резюме авито",
         f"{role} {city} резюме superjob работа зарплата",
+        f"{role} {city} резюме городработ карьерист профи",
     ]
     return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
 
@@ -151,9 +174,10 @@ def _is_relevant(
     * ``hh.ru`` URLs must not point at category/directory pages (``/resumes/``,
       ``/resume/category-``) or employer vacancy pages (``/vakansii/``,
       ``/vacancy/``).
-    * Avito / SuperJob / Rabota.ru / Zarplata.ru genuine resumes rarely contain
-      ``/resume/`` in the URL path (Avito profiles live under
-      ``/predlozheniya_uslug/`` or plain category paths), so those URLs are NEVER
+    * Avito / SuperJob / Rabota.ru / Zarplata.ru / GorodRabot / Careerist /
+      Profi.ru genuine resumes rarely contain ``/resume/`` in the URL path
+      (Avito profiles live under ``/predlozheniya_uslug/`` or plain category
+      paths), so those URLs are NEVER
       rejected merely because the path lacks ``/resume/``. Instead, any result
       from those domains whose Google title/snippet mentions ``резюме``,
       ``ищу работу`` or ``опыт`` — and is not an employer job ad (``требуется``,

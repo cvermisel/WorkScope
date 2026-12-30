@@ -5,7 +5,8 @@ Strategies, in order:
      ``HH-User-Agent`` header and an optional bearer token;
   2. public web search (``hh.ru/search/resume``) as a token-free fallback.
 
-Both strategies always pass ``text={role}`` (the target profession keywords) and
+Both strategies always pass ``text={role}`` (the target profession keywords) with
+``search_field="name"`` (match the role in the resume *title*) and
 sort results by the freshest publication/update date
 (``order_by="publication_time"``), so the direct HH fallback returns genuinely
 fresh, active candidates for the requested role in the requested city rather
@@ -38,6 +39,11 @@ SOURCE = "HH.ru"
 # direct-API/web fallback surfaces genuinely fresh, active candidates instead of
 # the default relevance-ranked mix (which returns stale, random professions).
 ORDER_BY_FRESH = "publication_time"
+
+# Search the resume *title* (profession name) field so fallback resumes are
+# fresh candidates specifically carrying {role} in their title, not resumes that
+# merely mention the words somewhere in the body.
+SEARCH_FIELD_NAME = "name"
 
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
@@ -125,7 +131,8 @@ async def search_resumes(
     """Search hh.ru resumes across all synonym phrases via API and/or web.
 
     Every request carries ``text={role}`` (the synonym phrase, falling back to
-    the raw role keywords so the query is never empty/profession-agnostic) and
+    the raw role keywords so the query is never empty/profession-agnostic),
+    ``search_field=name`` (role matched in the resume title) and
     ``order_by=publication_time`` so the fallback surfaces the freshest active
     candidates for the target role in the target city.
     """
@@ -165,7 +172,7 @@ async def _search_api(
     area: Optional[int],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Query the official resumes API (role text, sorted by freshest first)."""
+    """Query the official resumes API (role text, title field, freshest first)."""
     if limit <= 0:
         return []
 
@@ -176,6 +183,8 @@ async def _search_api(
     }
     if phrase:
         params["text"] = phrase
+        # Match the role in the resume title so fallbacks are role-specific.
+        params["search_field"] = SEARCH_FIELD_NAME
     if area is not None:
         params["area"] = area
 
@@ -201,7 +210,7 @@ async def _search_web(
     area: Optional[int],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scrape the public hh.ru resume search page (freshest role matches first)."""
+    """Scrape the public hh.ru resume search page (freshest role titles first)."""
     if limit <= 0:
         return []
 
@@ -211,6 +220,8 @@ async def _search_web(
     }
     if phrase:
         params["text"] = phrase
+        # Same title-field targeting on the web endpoint as on the JSON API.
+        params["search_field"] = SEARCH_FIELD_NAME
     if area is not None:
         params["area"] = area
 
