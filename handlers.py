@@ -28,12 +28,18 @@ import diagnostics
 from config import (
     ADMIN_CHAT_ID,
     ADMIN_IDS,
-    DAILY_SEARCH_LIMIT,
+    AUTO_RADAR_MAX_CANDIDATES,
+    AUTO_RADAR_MIN_SCORE,
     MAX_CANDIDATES,
+    PUBLIC_OFFER_URL,
+    RENEWAL_REMINDER_HOURS,
+    SUBSCRIPTION_DAILY_LIMIT,
+    SUBSCRIPTION_DAYS,
     SUBSCRIPTION_PRICE_RUB,
 )
 from parsers import aggregator
 from parsers.common import source_badge
+from payments import platega
 
 logger = logging.getLogger(__name__)
 
@@ -117,13 +123,13 @@ def back_keyboard() -> InlineKeyboardMarkup:
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
-    """Subscription screen keyboard with a placeholder payment button."""
+    """Subscription screen keyboard with the active SBP payment button."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"💳 Оплатить {SUBSCRIPTION_PRICE_RUB} ₽/мес (Скоро)",
-                    callback_data="payment_placeholder",
+                    text=f"💳 Оплатить {SUBSCRIPTION_PRICE_RUB} ₽ по СБП",
+                    callback_data="payment_sbp",
                 )
             ],
             [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
@@ -137,8 +143,47 @@ def paywall_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"💎 Оформить подписку ({SUBSCRIPTION_PRICE_RUB} ₽/мес)",
+                    text=(
+                        f"💎 Оформить подписку "
+                        f"({SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней)"
+                    ),
                     callback_data="subscription_info",
+                )
+            ],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
+        ]
+    )
+
+
+def payment_keyboard(redirect_url: str, order_id: str) -> InlineKeyboardMarkup:
+    """Payment link + idempotent status-check button."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🔗 Перейти к оплате ({SUBSCRIPTION_PRICE_RUB} ₽)",
+                    url=redirect_url,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Проверить оплату",
+                    callback_data=f"check_payment:{order_id}",
+                )
+            ],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
+        ]
+    )
+
+
+def check_payment_keyboard(order_id: str) -> InlineKeyboardMarkup:
+    """Keyboard shown while a payment is still pending."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Проверить оплату",
+                    callback_data=f"check_payment:{order_id}",
                 )
             ],
             [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
@@ -186,9 +231,23 @@ def experience_keyboard() -> InlineKeyboardMarkup:
 # --- Screens -------------------------------------------------------------------
 
 
-def welcome_text(free_searches_left: int, unlimited: bool = False) -> str:
+def welcome_text(
+    free_searches_left: int,
+    unlimited: bool = False,
+    sub_until: Optional[Any] = None,
+) -> str:
     if unlimited:
         status = "♾ <b>Безлимит</b> (администратор)"
+    elif db.has_active_subscription({"sub_until": sub_until}):
+        date_text = (
+            sub_until.strftime("%d.%m.%Y")
+            if hasattr(sub_until, "strftime")
+            else str(sub_until)[:10]
+        )
+        status = (
+            f"💎 <b>Подписка активна</b> до {date_text} · "
+            f"до {SUBSCRIPTION_DAILY_LIMIT} поисков/день"
+        )
     else:
         status = f"🎁 Доступно бесплатных поисков: <b>{free_searches_left}</b>"
     return (
@@ -203,18 +262,35 @@ def welcome_text(free_searches_left: int, unlimited: bool = False) -> str:
 
 
 async def _show_start(message: Message, user_id: int) -> None:
-    """Render the /start welcome screen with inline buttons and persistent menu.
+    """Render the /start welcome screen; attach the persistent button ONCE.
 
-    Telegram allows only one keyboard type per message, so the inline buttons and
-    the persistent bottom button are sent as two companion messages.
+    On the very first /start (`offer_shown = FALSE`) a companion message carries
+    the public offer notice plus the persistent bottom keyboard. The offer flag
+    is flipped atomically in PostgreSQL, so every subsequent /start or
+    '🏠 Главное меню' press sends ONLY the welcome message — no second message
+    and no stickers ever again.
     """
     user = await db.get_user(user_id)
-    free_left = user["free_searches_left"] if user else 0
+    free_left = db.free_quota_remaining(user)
+    sub_until = user["sub_until"] if user else None
     await message.answer(
-        welcome_text(free_left, unlimited=user_id in ADMIN_IDS),
+        welcome_text(
+            free_left,
+            unlimited=user_id in ADMIN_IDS,
+            sub_until=sub_until,
+        ),
         reply_markup=main_menu_keyboard(),
     )
-    await message.answer("🏠", reply_markup=persistent_menu_keyboard())
+    if user is not None and not user["offer_shown"]:
+        if await db.mark_offer_shown(user_id):
+            await message.answer(
+                "📄 Продолжая пользоваться ботом, вы принимаете условия "
+                f"<a href='{PUBLIC_OFFER_URL}'>"
+                "Пользовательского соглашения (оферты)</a>.",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=persistent_menu_keyboard(),
+            )
 
 
 # --- /start --------------------------------------------------------------------
@@ -395,26 +471,27 @@ async def cb_search_start(callback: CallbackQuery, state: FSMContext) -> None:
     is_admin = callback.from_user.id in ADMIN_IDS
     user = await db.get_user(callback.from_user.id)
     has_sub = db.has_active_subscription(user)
-    free_left = user["free_searches_left"] if user else 0
+    free_left = db.free_quota_remaining(user)
 
     if not is_admin and not has_sub and free_left <= 0:
         await callback.message.answer(
             "🚫 Бесплатные поиски закончились.\n\n"
-            f"Оформите подписку за {SUBSCRIPTION_PRICE_RUB} ₽/мес, чтобы получить "
-            "неограниченные поиски и ежедневный авто-радар новых сильных кандидатов.",
+            f"Оформите подписку за {SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней, "
+            f"чтобы получить до {SUBSCRIPTION_DAILY_LIMIT} поисков в день и "
+            "ежедневный авто-радар новых сильных кандидатов.",
             reply_markup=paywall_keyboard(),
         )
         await callback.answer()
         return
 
-    # Active Pro subscribers get a generous daily allowance, reset at 00:00 UTC.
+    # Active subscribers get up to SUBSCRIPTION_DAILY_LIMIT searches/day (00:00 UTC).
     if (
         not is_admin
         and has_sub
-        and await db.get_daily_used(callback.from_user.id) >= DAILY_SEARCH_LIMIT
+        and await db.get_daily_used(callback.from_user.id) >= SUBSCRIPTION_DAILY_LIMIT
     ):
         await callback.message.answer(
-            f"🚫 Достигнут дневной лимит — <b>{DAILY_SEARCH_LIMIT} поисков в день</b>.\n\n"
+            f"🚫 Достигнут дневной лимит — <b>{SUBSCRIPTION_DAILY_LIMIT} поисков в день</b>.\n\n"
             "Лимит автоматически обновится в 00:00 UTC. Спасибо, что пользуетесь "
             "WorkScope!",
             reply_markup=main_menu_keyboard(),
@@ -521,7 +598,7 @@ async def cb_skip_salary(callback: CallbackQuery, state: FSMContext) -> None:
         data.get("experience_required", False),
     )
     await callback.answer()
-    await _run_search(callback.message, callback.from_user.id, filters)
+    await _run_search(callback.message, callback.from_user.id, filters, state)
 
 
 @router.message(SearchStates.waiting_salary, F.text)
@@ -536,7 +613,7 @@ async def step_salary_text(message: Message, state: FSMContext) -> None:
         salary_max,
         data.get("experience_required", False),
     )
-    await _run_search(message, message.from_user.id, filters)
+    await _run_search(message, message.from_user.id, filters, state)
 
 
 @router.message(SearchStates.waiting_salary, ~F.text)
@@ -552,7 +629,10 @@ async def step_salary_non_text(message: Message) -> None:
 
 
 async def _run_search(
-    message: Message, user_id: int, filters: dict[str, Any]
+    message: Message,
+    user_id: int,
+    filters: dict[str, Any],
+    state: FSMContext,
 ) -> None:
     """Run the full search pipeline for filters collected from the 4-step form."""
     status = await message.answer(
@@ -627,14 +707,16 @@ async def _run_search(
         return
 
     # Deliver value first, then charge. Admins (ADMIN_IDS) always search for
-    # free; active subscribers consume their generous daily allowance.
+    # free; active subscribers use their 30/day allowance; everyone else uses
+    # the single free demo search followed by any referral bonus searches.
     user = await db.get_user(user_id)
+    has_sub = db.has_active_subscription(user)
     is_admin = user_id in ADMIN_IDS
     if not is_admin:
-        if db.has_active_subscription(user):
+        if has_sub:
             await db.consume_daily_search(user_id)
         else:
-            await db.deduct_free_search(user_id)
+            await db.consume_non_subscriber_search(user_id)
     await db.log_search(user_id, filters.get("raw_text", ""), filters)
 
     shown = result.candidates[:MAX_CANDIDATES]
@@ -648,9 +730,23 @@ async def _run_search(
     for index, candidate in enumerate(shown, start=1):
         await _send_candidate_card(message, index, candidate)
 
+    # Keep the last filters so an active subscriber can activate a daily radar
+    # by clicking the inline button below (no sensitive data in callback_data).
+    await state.update_data(last_filters=filters)
+    results_keyboard = main_menu_keyboard()
+    if has_sub:
+        results_keyboard.inline_keyboard.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    text="📡 Авто-радар по этому запросу",
+                    callback_data="radar_enable",
+                )
+            ],
+        )
     await message.answer(
-        "Хотите новый подбор? Нажмите «🎯 Найти кадры».",
-        reply_markup=main_menu_keyboard(),
+        "Хотите новый подбор? Нажмите «🔎 Найти кадры».",
+        reply_markup=results_keyboard,
     )
 
     if trace:
@@ -716,10 +812,10 @@ async def cmd_diag(message: Message) -> None:
     await message.answer(trace.render())
 
 
-async def _send_candidate_card(
-    message: Message, index: int, candidate: dict[str, Any]
-) -> None:
-    """Render and send a single candidate card with a resume link."""
+def _candidate_card_content(
+    index: int, candidate: dict[str, Any]
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Build the text and inline resume button for one candidate card."""
     name = escape(str(candidate.get("name") or "Кандидат"))
     age = candidate.get("age")
     age_text = escape(f", {age} лет") if age else ""
@@ -763,34 +859,312 @@ async def _send_candidate_card(
                 [InlineKeyboardButton(text="🔗 Открыть резюме", url=str(resume_url))]
             ]
         )
+    return "\n".join(lines), reply_markup
 
-    await message.answer("\n".join(lines), reply_markup=reply_markup)
+
+async def _send_candidate_card(
+    message: Message, index: int, candidate: dict[str, Any]
+) -> None:
+    """Render and send a single candidate card with a resume link."""
+    text, reply_markup = _candidate_card_content(index, candidate)
+    await message.answer(text, reply_markup=reply_markup)
 
 
-# --- Subscription --------------------------------------------------------------
+# --- Subscription & Platega SBP payments ----------------------------------------
 
 
 @router.callback_query(F.data == "subscription_info")
 async def cb_subscription_info(callback: CallbackQuery) -> None:
-    """Explain subscription benefits and show the placeholder payment button."""
+    """Explain subscription benefits and show the active SBP payment button."""
     await callback.message.answer(
-        f"💎 <b>Подписка WorkScope — {SUBSCRIPTION_PRICE_RUB} ₽/мес</b>\n\n"
+        f"💎 <b>Подписка WorkScope — {SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней</b>\n\n"
         "Что входит:\n"
-        "• ♾ неограниченные поиски кандидатов;\n"
-        "• 📡 ежедневный авто-радар: бот сам присылает новых сильных кандидатов;\n"
+        f"• до <b>{SUBSCRIPTION_DAILY_LIMIT} поисков в день</b>;\n"
+        "• 📡 ежедневный авто-радар в <b>10:00 МСК</b>: бот сам присылает до 2 "
+        "новых кандидатов с оценкой от 7/10;\n"
         "• ⚡️ приоритетная обработка запросов.\n\n"
-        "Отмена в любой момент, без скрытых платежей.",
+        "Без скрытых автосписаний: продление только вручную раз в 30 дней.\n"
+        f"<a href='{PUBLIC_OFFER_URL}'>Пользовательское соглашение (оферта)</a>",
         reply_markup=subscription_keyboard(),
+        disable_web_page_preview=True,
     )
     await callback.answer()
 
 
-@router.callback_query(F.data == "payment_placeholder")
-async def cb_payment_placeholder(callback: CallbackQuery) -> None:
-    """Placeholder payment handler (payment integration coming soon)."""
-    await callback.answer(
-        "Оплата скоро появится — мы уже подключаем платёжную систему.",
-        show_alert=True,
+@router.callback_query(F.data == "payment_sbp")
+async def cb_payment_sbp(callback: CallbackQuery) -> None:
+    """Create a pending order and request an SBP payment URL from Platega."""
+    user_id = callback.from_user.id
+    if not platega.is_configured():
+        await callback.message.answer(
+            "💳 Оплата по СБП пока недоступна: платёжные ключи ещё не подключены.\n\n"
+            "Напишите в «🆘 Поддержку» — поможем активировать подписку.",
+            reply_markup=back_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    order_id = await db.create_order(user_id, SUBSCRIPTION_PRICE_RUB)
+    try:
+        payment = await platega.create_sbp_payment(
+            order_id=order_id,
+            user_id=user_id,
+            amount=SUBSCRIPTION_PRICE_RUB,
+            username=callback.from_user.username,
+        )
+    except platega.PlategaError as exc:
+        logger.warning("Platega payment creation failed for %s: %s", user_id, exc)
+        await callback.message.answer(
+            "⚠️ Не удалось сформировать ссылку на оплату. Попробуйте чуть позже "
+            "или напишите в «🆘 Поддержку».",
+            reply_markup=back_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    await db.attach_platega_tx(order_id, payment["transaction_id"])
+    await callback.message.answer(
+        f"💳 <b>Подписка WorkScope — {SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней</b>\n\n"
+        "Оплатите по СБП по ссылке ниже, затем нажмите «🔄 Проверить оплату».\n"
+        "Автоматических списаний нет — продление только вручную.",
+        reply_markup=payment_keyboard(payment["redirect"], order_id),
+        disable_web_page_preview=True,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("check_payment:"))
+async def cb_check_payment(callback: CallbackQuery) -> None:
+    """Check a pending order via Platega; idempotently activate on CONFIRMED."""
+    order_id = (callback.data or "").split(":", 1)[1]
+    order = await db.get_order(order_id)
+    if order is None or int(order["user_id"]) != callback.from_user.id:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["status"] == "paid":
+        await callback.message.answer(
+            "✅ Подписка уже активна — повторно оплачивать не нужно.",
+            reply_markup=main_menu_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    status = ""
+    if order["platega_tx_id"]:
+        status = await platega.get_transaction_status(order["platega_tx_id"])
+    if status == "CONFIRMED":
+        activated_for = await db.mark_order_paid(order_id, order["platega_tx_id"])
+        if activated_for is not None:
+            await notify_subscription_paid(callback.bot, activated_for)
+        else:
+            await callback.message.answer(
+                "✅ Подписка уже активна — повторно оплачивать не нужно.",
+                reply_markup=main_menu_keyboard(),
+            )
+    else:
+        await callback.message.answer(
+            "⏳ Оплата ещё не поступила. После оплаты в СБП нажмите "
+            "«🔄 Проверить оплату» ещё раз.",
+            reply_markup=check_payment_keyboard(order_id),
+        )
+    await callback.answer()
+
+
+async def process_platega_confirmation(
+    tx_id: str, order_id: str = "", amount: Optional[Any] = None
+) -> Optional[int]:
+    """Map a CONFIRMED webhook to an order and activate it exactly once.
+
+    Returns the user_id only when this webhook performed the pending -> paid
+    transition; duplicate webhooks return None.
+    """
+    if amount is not None:
+        try:
+            if float(amount) < SUBSCRIPTION_PRICE_RUB:
+                logger.warning("Ignoring underpaid Platega webhook tx=%s", tx_id)
+                return None
+        except (TypeError, ValueError):
+            return None
+    if order_id:
+        return await db.mark_order_paid(order_id, tx_id or None)
+    if tx_id:
+        order = await db.get_order_by_tx(tx_id)
+        if order is not None:
+            return await db.mark_order_paid(str(order["order_id"]), tx_id)
+    return None
+
+
+async def notify_subscription_paid(bot: Bot, user_id: int) -> None:
+    """Tell the user their subscription is active."""
+    await bot.send_message(
+        user_id,
+        f"✅ <b>Оплата получена! Подписка WorkScope активна на {SUBSCRIPTION_DAYS} дней.</b>\n\n"
+        f"До {SUBSCRIPTION_DAILY_LIMIT} поисков в день, ежедневный авто-радар в 10:00 МСК "
+        "и приоритетная обработка.\n"
+        "Автоматических списаний нет — продление вручную.",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+# --- Auto-Radar (10:00 MSK / 07:00 UTC) -----------------------------------------
+
+
+@router.callback_query(F.data == "radar_enable")
+async def cb_radar_enable(callback: CallbackQuery, state: FSMContext) -> None:
+    """Save or replace the active subscriber's daily radar for the last search."""
+    user = await db.get_user(callback.from_user.id)
+    if not db.has_active_subscription(user) and callback.from_user.id not in ADMIN_IDS:
+        await callback.answer(
+            "Авто-радар доступен активным подписчикам.", show_alert=True
+        )
+        return
+    filters = (await state.get_data()).get("last_filters") or {}
+    city = str(filters.get("city") or "").strip()
+    role = " ".join(
+        filters.get("keywords") or filters.get("keywords_list") or []
+    ).strip()
+    if not city and not role:
+        await callback.answer(
+            "Сначала выполните поиск, чтобы настроить авто-радар.", show_alert=True
+        )
+        return
+    await db.save_auto_radar(
+        callback.from_user.id,
+        city,
+        role,
+        filters.get("salary_max"),
+        bool(filters.get("experience_required")),
+    )
+    await callback.message.answer(
+        "📡 <b>Авто-радар включён!</b>\n\n"
+        f"Запрос: {escape(role or 'любая должность')} · {escape(city or 'любой город')}\n"
+        f"Каждый день в 10:00 МСК пришлём до {AUTO_RADAR_MAX_CANDIDATES} новых "
+        f"кандидатов с оценкой от {AUTO_RADAR_MIN_SCORE}/10 (только неповторимых).\n\n"
+        "Чтобы сменить запрос, выполните новый поиск и снова нажмите кнопку радара.",
+        reply_markup=back_keyboard(),
+    )
+    await callback.answer()
+
+
+async def run_auto_radar(bot: Bot) -> None:
+    """Execute active radars, sending only new strong candidates (<=2 per user)."""
+    radars = await db.get_active_radars()
+    for radar in radars:
+        user_id = int(radar["user_id"])
+        filters = _build_filters(
+            radar.get("city"),
+            radar.get("role"),
+            radar.get("budget"),
+            bool(radar.get("experience")),
+        )
+        try:
+            result = await aggregator.aggregate_resumes(filters)
+        except Exception as exc:  # noqa: BLE001 - one radar must not stop the rest
+            logger.exception("Auto-radar pipeline failed for user %s: %s", user_id, exc)
+            continue
+
+        strong = sorted(
+            (
+                c
+                for c in result.candidates
+                if (c.get("score") or 0) >= AUTO_RADAR_MIN_SCORE
+            ),
+            key=lambda c: c.get("score") or 0,
+            reverse=True,
+        )
+        sent = 0
+        for candidate in strong:
+            url = str(candidate.get("resume_url") or "").strip()
+            if not url:
+                continue
+            try:
+                text, markup = _candidate_card_content(sent + 1, candidate)
+                await bot.send_message(user_id, text, reply_markup=markup)
+            except Exception as exc:  # noqa: BLE001 - keep other deliveries alive
+                logger.warning("Auto-radar delivery failed for %s: %s", user_id, exc)
+                continue
+            await db.mark_resume_sent(user_id, url)
+            sent += 1
+            if sent >= AUTO_RADAR_MAX_CANDIDATES:
+                break
+        if sent:
+            logger.info("Auto-radar delivered %s candidates to %s", sent, user_id)
+
+
+async def send_renewal_reminders(bot: Bot) -> None:
+    """Remind subscribers whose subscription expires within 48 hours (once)."""
+    for user_id in await db.get_subscribers_expiring_soon(RENEWAL_REMINDER_HOURS):
+        if not await db.claim_renewal_reminder(user_id, RENEWAL_REMINDER_HOURS):
+            continue
+        try:
+            await bot.send_message(
+                user_id,
+                "⏰ <b>Подписка WorkScope истекает менее чем через 48 часов.</b>\n\n"
+                f"Продлите её на {SUBSCRIPTION_DAYS} дней за {SUBSCRIPTION_PRICE_RUB} ₽, "
+                f"чтобы сохранить до {SUBSCRIPTION_DAILY_LIMIT} поисков в день и "
+                "ежедневный авто-радар в 10:00 МСК.\n"
+                "Автоматических списаний нет — продление вручную.",
+                reply_markup=subscription_keyboard(),
+            )
+        except Exception as exc:  # noqa: BLE001 - one failed DM must not stop others
+            logger.warning("Renewal reminder failed for %s: %s", user_id, exc)
+
+
+async def daily_radar_job(bot: Bot) -> None:
+    """Run all daily radar tasks: auto-radars + renewal reminders."""
+    try:
+        await run_auto_radar(bot)
+    except Exception as exc:  # noqa: BLE001 - scheduler must survive any failure
+        logger.exception("Auto-radar job failed: %s", exc)
+    try:
+        await send_renewal_reminders(bot)
+    except Exception as exc:  # noqa: BLE001 - scheduler must survive any failure
+        logger.exception("Renewal reminder job failed: %s", exc)
+
+
+# --- Admin VIP grant ------------------------------------------------------------
+
+
+@router.message(Command("vip"))
+async def cmd_vip(message: Message, bot: Bot) -> None:
+    """Admin-only: /vip <user_id> [days] grants or extends a subscription."""
+    is_admin_chat = str(message.chat.id) == str(ADMIN_CHAT_ID)
+    is_admin_user = message.from_user is not None and (
+        message.from_user.id in ADMIN_IDS
+        or str(message.from_user.id) == str(ADMIN_CHAT_ID)
+    )
+    if not (is_admin_chat or is_admin_user):
+        await message.answer("Команда доступна только администратору.")
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Использование: /vip <user_id> [days]")
+        return
+    days = (
+        int(parts[2])
+        if len(parts) > 2 and parts[2].isdigit() and int(parts[2]) > 0
+        else SUBSCRIPTION_DAYS
+    )
+    target_id = int(parts[1])
+    await db.get_or_create_user(target_id, None)
+    sub_until = await db.grant_subscription(target_id, days)
+    date_text = sub_until.strftime("%d.%m.%Y")
+    try:
+        await bot.send_message(
+            target_id,
+            f"💎 Администратор активировал вам подписку WorkScope на {days} дней "
+            f"(до {date_text}).\n\n"
+            f"До {SUBSCRIPTION_DAILY_LIMIT} поисков в день и авто-радар в 10:00 МСК.",
+            reply_markup=main_menu_keyboard(),
+        )
+        notified = True
+    except Exception as exc:  # noqa: BLE001 - DB grant succeeded regardless
+        logger.warning("Could not notify VIP user %s: %s", target_id, exc)
+        notified = False
+    await message.answer(
+        f"✅ Пользователю {target_id} продлена подписка на {days} дней (до {date_text})."
+        + ("" if notified else "\n⚠️ Не удалось отправить уведомление пользователю.")
     )
 
 

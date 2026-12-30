@@ -75,11 +75,33 @@ ADMIN_CHAT_ID: str = (
     os.getenv("ADMIN_CHAT_ID", "").strip() or str(next(iter(ADMIN_IDS)))
 )
 
-# --- Business rules ---
-DEFAULT_FREE_SEARCHES: int = 2
+# --- Subscription, public offer & auto-radar ---
 SUBSCRIPTION_PRICE_RUB: int = 199
-# Generous anti-abuse cap for active Pro subscribers, reset daily at 00:00 UTC.
-DAILY_SEARCH_LIMIT: int = 45
+SUBSCRIPTION_DAYS: int = 30
+# Active subscribers get up to 30 searches/day, reset daily at 00:00 UTC.
+SUBSCRIPTION_DAILY_LIMIT: int = 30
+# Backwards-compatible alias for older imports.
+DAILY_SEARCH_LIMIT: int = SUBSCRIPTION_DAILY_LIMIT
+# Non-subscribers get exactly 1 free (demo) search + any referral bonuses.
+DEFAULT_FREE_SEARCHES: int = 1
+FREE_SEARCH_LIMIT: int = 1
+# Auto-radar runs at 10:00 MSK == 07:00 UTC.
+AUTO_RADAR_HOUR_UTC: int = 7
+AUTO_RADAR_MAX_CANDIDATES: int = 2
+AUTO_RADAR_MIN_SCORE: int = 7
+RENEWAL_REMINDER_HOURS: int = 48
+PUBLIC_OFFER_URL: str = (
+    "https://telegra.ph/Polzovatelskoe-soglashenie-Publichnaya-oferta-servisa-WorkScope-12-30"
+)
+
+# --- Platega.io (SBP payments) ---
+PLATEGA_MERCHANT_ID: str = os.getenv("PLATEGA_MERCHANT_ID", "").strip()
+PLATEGA_SECRET_KEY: str = os.getenv("PLATEGA_SECRET_KEY", "").strip()
+PLATEGA_API_BASE_URL: str = os.getenv(
+    "PLATEGA_API_BASE_URL", "https://api.payplatform.cc"
+).strip().rstrip("/")
+PLATEGA_SBP_METHOD: int = 2
+
 # Candidates below this score are unrelated and never shown (incl. score-1).
 PARTIAL_CANDIDATE_SCORE: int = 5
 # Strict final shortlist: only the Top 4 best vetted candidates are returned.
