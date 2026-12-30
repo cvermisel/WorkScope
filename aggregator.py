@@ -24,7 +24,7 @@ from bs4 import BeautifulSoup
 import diagnostics
 import llm_service
 from config import MAX_RAW_RESUMES
-from parsers import common, hh_parser, search_api_parser
+from parsers import cities, common, hh_parser, search_api_parser
 
 logger = logging.getLogger(__name__)
 
@@ -66,25 +66,14 @@ BOARD_BATCH_SCORE = 6
 # normalised candidate detail before it may be shown; thinner stubs are dropped
 # rather than exposed as a blind link.
 MIN_ENRICHED_CHARS = 80
-# Avito, SuperJob, Rabota.ru, Zarplata.ru, GorodRabot, Careerist and Profi.ru
-# aggressively block direct HTML scraping from Render's US IP ("профиль
-# недоступен"), so a failed fetch there says nothing about the candidate's
-# quality. Their genuine Google resume snippets are preserved with a much lower
-# bar — at least this many characters — so these boards never silently drop
-# their whole yield (valid profiles such as ``avito.ru/.../rezume/...`` with a
-# short title must never be discarded as "сниппет без деталей") while HH.ru
-# profiles enrich fine.
-BLOCKED_BOARD_MIN_SNIPPET_CHARS = 15
+# Avito, SuperJob, Rabota.ru and Zarplata.ru aggressively block direct HTML
+# scraping from Render's US IP ("профиль недоступен"), so a failed fetch there
+# says nothing about the candidate's quality. Their genuine Google resume snippets
+# are preserved with a much lower bar — at least this many characters — so these
+# boards never silently drop their whole yield while HH.ru profiles enrich fine.
+BLOCKED_BOARD_MIN_SNIPPET_CHARS = 35
 # Root domains of the boards known to block direct HTML fetching from cloud IPs.
-_BLOCKED_BOARD_ROOTS = (
-    "avito.ru",
-    "superjob.ru",
-    "rabota.ru",
-    "zarplata.ru",
-    "gorodrabot.ru",
-    "careerist.ru",
-    "profi.ru",
-)
+_BLOCKED_BOARD_ROOTS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
 
 # --- Recency / zombie-resume filtering ----------------------------------------
 # A resume whose last activity/update year is older than
@@ -94,6 +83,8 @@ _BLOCKED_BOARD_ROOTS = (
 # keeps 2025-2027 activity and drops 2015-2024 zombie resumes, and in 2027 it
 # keeps 2026-2028 without any code change.
 STALE_YEAR_LOOKBACK = 1
+# Strict max age (days) for parsed calendar dates (e.g. careerist.ru "от 03 Сентября 2024").
+MAX_RESUME_AGE_DAYS = 540  # ~18 months
 # Activity/update markers on resume pages. hh.ru mixes regular spaces, non-breaking
 # spaces (\xa0 / &nbsp;) and sometimes no separator at all ("Обновлено19.08.2016"),
 # so whitespace is normalised before matching and the explicit date patterns below
@@ -106,8 +97,32 @@ _UPDATED_DATE_RE = re.compile(
 #   "Был 2 июня 2020" / "Была на сайте 12.05.2023" -> year within ~40 chars
 _WAS_YEAR_RE = re.compile(r"(был[аи]?)\s+.{0,40}?(20\d{2})", re.IGNORECASE)
 # Generic fallback: any activity lead word paired with a nearby 4-digit year.
-_ACTIVITY_LEAD_RE = re.compile(r"\b(был[аи]?|обновлен[оа]?)\b", re.IGNORECASE)
+_ACTIVITY_LEAD_RE = re.compile(
+    r"\b(был[аи]?|обновлен[оа]?|размещен[оа]?|опубликован[оа]?|от)\b",
+    re.IGNORECASE,
+)
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
+_RU_MONTHS = {
+    "января": 1, "январь": 1,
+    "февраля": 2, "февраль": 2,
+    "марта": 3, "март": 3,
+    "апреля": 4, "апрель": 4,
+    "мая": 5, "май": 5,
+    "июня": 6, "июнь": 6,
+    "июля": 7, "июль": 7,
+    "августа": 8, "август": 8,
+    "сентября": 9, "сентябрь": 9,
+    "октября": 10, "октябрь": 10,
+    "ноября": 11, "ноябрь": 11,
+    "декабря": 12, "декабрь": 12,
+}
+# Explicit calendar dates: "от 03 Сентября 2024", "обновлено 13 мая 2024".
+_DATED_ACTIVITY_RE = re.compile(
+    r"(?:от|обновлен[оа]?|размещен[оа]?|опубликован[оа]?|"
+    r"дата\s+(?:публикации|обновления)|был[аи]?\s+на\s+сайте)\s*:?\s*"
+    r"(?P<day>\d{1,2})\s+(?P<month>[а-яё]+)\s+(?P<year>20\d{2})",
+    re.IGNORECASE,
+)
 
 # --- Listing-page expansion ----------------------------------------------------
 # Many index hits are resume *listing/search* pages (e.g. hh.ru/search/resume,
@@ -115,8 +130,9 @@ _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 # pages are parsed into their individual candidate cards so a serper hit is never
 # silently dropped just because it points at a listing.
 _RESUME_PATH_RE = re.compile(
-    # A real resume id — but never a reserved listing word such as "/resume/search".
-    r"/resume/(?!(?:search|resumes|list|index)\b)([A-Za-z0-9_\-]{3,})",
+    # Individual resume pages: /resume/<id> (hh, superjob, etc.) or Avito
+    # /<city>/rezume/<slug> (never bare /rezume, search, list, etc.).
+    r"(?:/resume/(?!(?:search|resumes|list|index)\b)|/rezume/(?!\?(?:$|[^0-9])|search\b|resumes\b|list\b|index\b)[A-Za-z0-9_\-]{3,})",
     re.IGNORECASE,
 )
 _AGE_RE = re.compile(r"(\d{2})\s*(?:год|года|лет)")
@@ -226,10 +242,9 @@ def _candidate_detail_chars(item: dict[str, Any]) -> int:
 
 
 def _is_blocked_board_url(url: str) -> bool:
-    """True for Avito / SuperJob / Rabota.ru / Zarplata.ru / GorodRabot /
-    Careerist / Profi.ru URLs (any subdomain).
+    """True for Avito / SuperJob / Rabota.ru / Zarplata.ru URLs (any subdomain).
 
-    These boards block direct HTML scraping from Render's US IP, so a failed
+    These four boards block direct HTML scraping from Render's US IP, so a failed
     profile fetch there is expected and must never drop the candidate as long as
     its Google title + snippet look like a genuine resume.
     """
@@ -270,7 +285,7 @@ def _snippet_has_stale_year(text: Any) -> bool:
         r"[^0-9]{0,16}(?:\d{1,2}\.\d{1,2}\.)?(20\d{2})",
         normalized,
     ):
-        if int(match.group(2)) < cutoff:
+        if int(match.group(1)) < cutoff:
             return True
     return False
 
@@ -280,8 +295,7 @@ def _stub_survives_failed_enrichment(item: dict[str, Any]) -> bool:
 
     * listing/category URLs are still dropped (never a blind listing link);
     * inactive candidates ("не ищет работу") are dropped everywhere;
-    * for the blocked non-HH boards (Avito/SuperJob/Rabota/Zarplata/GorodRabot/
-      Careerist/Profi)
+    * for the four boards that block direct HTML (Avito/SuperJob/Rabota/Zarplata)
       the Google title + snippet is preserved whenever it carries at least
       ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and shows no stale activity
       year — these candidates would otherwise ALL vanish because their pages can
@@ -303,6 +317,76 @@ def _stub_survives_failed_enrichment(item: dict[str, Any]) -> bool:
     if _candidate_detail_chars(item) < MIN_ENRICHED_CHARS:
         return False
     return not _snippet_has_stale_year(text)
+
+
+_RELOCATION_RE = re.compile(
+    r"(готов[а]?\s+к\s+переезду|переезд[ауе]?|релокац|relocat|готов[а]?\s+переехать|рассматрива\w+\s+переезд)",
+    re.IGNORECASE,
+)
+
+
+def _is_geographically_valid(
+    item: dict[str, Any], filters: dict[str, Any]
+) -> bool:
+    """Check if a candidate actually lives in the requested city/region.
+
+    Strict rules:
+    - Keep candidates whose actual residence is the target city or a nearby
+      town/suburb within the SAME oblast/krai/republic (e.g. suburbs of Irkutsk
+      or Krasnoyarsk).
+    - Drop candidates whose actual residence is a distant city/region (e.g.
+      Moscow or Kaliningrad when searching for Irkutsk/Krasnoyarsk), even if
+      they say "ready to relocate" (including when the target city is not named).
+    - Never trust a parser-stamped ``city`` field equal to the target city blindly:
+      always cross-check the profile/snippet text for a distant residence city.
+    """
+    target_city = filters.get("city")
+    if not target_city:
+        return True
+
+    text = _normalise_activity_text(
+        " ".join(
+            str(item.get(field) or "")
+            for field in ("title", "about", "location", "city_text")
+        )
+    )
+    lowered = text.lower()
+    candidate_city = (item.get("city") or "").strip() or None
+    residence_city = cities.extract_residence_city(text)
+
+    # 1. Explicit residence found in the profile/snippet text is the strongest signal.
+    if residence_city:
+        return cities.is_same_region_or_suburb(target_city, residence_city)
+
+    # 2. Structured city field that differs from target city is real candidate data
+    #    (e.g. HH API area.name) — verify it is local/same-region, never distant.
+    target_canon = cities._canonical(target_city)
+    if candidate_city and cities._canonical(candidate_city) != target_canon:
+        return cities.is_same_region_or_suburb(target_city, candidate_city)
+
+    # 3. Here candidate_city is empty or equal to target_city. Note that Serper and
+    #    HH-web parsers stamp item["city"] = target city on every hit, so inspect
+    #    the actual snippet/title text. Ignore relocation-destination mentions
+    #    ("готов к переезду в Иркутск") as proof of local residence.
+    mentioned = cities.extract_all_cities(text, exclude_relocation_targets=True)
+    local_mentions = [
+        c for c in mentioned if cities.is_same_region_or_suburb(target_city, c)
+    ]
+    distant_mentions = [
+        c for c in mentioned if not cities.is_same_region_or_suburb(target_city, c)
+    ]
+
+    # Candidate mentions a distant city and no non-relocation local city anywhere:
+    # e.g. "Москва, готов к переезду в Иркутск" or "Калининград. Готов к переезду" -> drop.
+    if distant_mentions and not local_mentions:
+        return False
+
+    # Pure relocation claim without local residence proof and without a structured
+    # city field -> unknown actual residence, drop conservatively.
+    if _RELOCATION_RE.search(lowered) and not local_mentions and not candidate_city:
+        return False
+
+    return True
 
 
 def _experience_from_text(text: str) -> Optional[str]:
@@ -347,14 +431,36 @@ def _normalise_activity_text(text: Any) -> str:
     ).strip()
 
 
-def extract_activity(text: str) -> Optional[tuple[int, str]]:
-    """Return ``(year, label)`` of the latest resume activity/update, if any.
+def _parse_dated_activity(text: str) -> Optional[datetime]:
+    """Parse an explicit calendar activity date (e.g. careerist 'от 03 Сентября 2024')."""
+    if not text:
+        return None
+    normalized = _normalise_activity_text(text)
+    best: Optional[datetime] = None
+    for match in _DATED_ACTIVITY_RE.finditer(normalized):
+        month = _RU_MONTHS.get(match.group("month").lower())
+        if not month:
+            continue
+        try:
+            dt = datetime(
+                int(match.group("year")),
+                month,
+                int(match.group("day")),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            continue
+        if best is None or dt > best:
+            best = dt
+    return best
 
-    Whitespace is normalised first (``\\xa0`` / ``&nbsp;`` -> space), then the
-    explicit ``Обновлено DD.MM.YYYY`` and generic ``Был(а) ... YYYY`` markers are
-    matched directly, so a non-breaking-space date like
-    ``"Обновлено\\xa019.08.2016"`` is still recognised as 2016 instead of being
-    treated as undated. Returns None only when no year can be found at all.
+
+def extract_activity(text: str) -> Optional[tuple[int, str]]:
+    """Return (year, label) of the latest resume activity/update, if any.
+
+    Handles "Обновлено DD.MM.YYYY", "Был(а) ... YYYY", and explicit calendar
+    dates like careerist.ru "от 03 Сентября 2024". Whitespace/nbsp is normalized
+    before matching. Returns None only when no year can be found at all.
     """
     if not text:
         return None
@@ -362,6 +468,8 @@ def extract_activity(text: str) -> Optional[tuple[int, str]]:
     found: list[tuple[int, str]] = []
     for match in _UPDATED_DATE_RE.finditer(normalized):
         found.append((int(match.group(2)), match.group(1)))
+    for match in _DATED_ACTIVITY_RE.finditer(normalized):
+        found.append((int(match.group("year")), "??"))
     for match in _WAS_YEAR_RE.finditer(normalized):
         found.append((int(match.group(2)), match.group(1)))
     if not found:
@@ -387,6 +495,20 @@ def _activity_token(activity: Optional[tuple[int, str]]) -> Optional[str]:
 def _is_stale(year: Optional[int], current_year: int) -> bool:
     """True when a *known* activity year is older than the freshness window."""
     return year is not None and year < current_year - STALE_YEAR_LOOKBACK
+
+
+def _is_stale_by_date(text: str, now: datetime) -> bool:
+    """True when an explicit calendar activity date is older than MAX_RESUME_AGE_DAYS.
+
+    Used for sources like careerist.ru that expose "от DD Месяц YYYY". A date
+    newer than the cutoff (or no parseable date) is not considered stale here;
+    the year-based zombie filter still applies as a fallback.
+    """
+    dt = _parse_dated_activity(text)
+    if dt is None:
+        return False
+    age_days = (now - dt).days
+    return age_days > MAX_RESUME_AGE_DAYS
 
 
 def _build_summary(
@@ -439,13 +561,39 @@ async def _fetch_page_html(
         return None
 
 
+_BANNED_URL_PATH_RE = re.compile(
+    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes/?$|/rezume/?$",
+    re.IGNORECASE,
+)
+
+
+def is_banned_listing_or_vacancy_url(url: str) -> bool:
+    """True for employer /vakansii/ pages and bare /resumes or /rezume directories.
+
+    Such URLs must be dropped BEFORE enrichment and BEFORE LLM scoring.
+    """
+    parsed = urlparse(url or "")
+    path = (parsed.path or "").lower()
+    full = (url or "").lower()
+    if _BANNED_URL_PATH_RE.search(path):
+        return True
+    if "avito.ru" in (parsed.hostname or "").lower() and ("?p=" in full or "&p=" in full):
+        if "/rezume" in path:
+            return True
+    return False
+
+
 def is_individual_url(url: str) -> bool:
-    """True when the URL points at a single resume (has a ``/resume/<id>`` part)."""
+    """True when the URL points at a single resume (``/resume/<id>`` or Avito card)."""
+    if is_banned_listing_or_vacancy_url(url):
+        return False
     return bool(_RESUME_PATH_RE.search(urlparse(url or "").path))
 
 
 def is_listing_url(url: str) -> bool:
     """True when the URL looks like a resume listing/search page (no resume id)."""
+    if is_banned_listing_or_vacancy_url(url):
+        return True
     if is_individual_url(url):
         return False
     path = urlparse(url or "").path.lower()
@@ -569,23 +717,22 @@ def _board_batch(item: dict[str, Any], filters: dict[str, Any]) -> dict[str, Any
 def _prioritise_profiles(
     resolved: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Put genuine individual candidates first, category/batch URLs last.
+    """Put genuine individual candidates first, drop all category/batch URLs.
 
-    Individual profiles (``is_individual_url == True``) always come first so the
-    LLM sees real people before anything else. Unexpanded category/batch URLs are
-    pushed to the very end and dropped entirely once at least
-    ``MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION`` individual candidates exist — a paying
-    business wants vetted people, not search-page links.
+    Individual profiles (``is_individual_url == True``) are the only candidates
+    that reach the LLM. Unexpanded category/batch/listing URLs are COMPLETELY
+    BANNED - a paying business wants vetted people, not search-page links like
+    "Резюме Бариста в Хабаровске — Найдено 413 резюме".
+
+    If a listing URL cannot be unpacked into individual candidate cards, it is
+    dropped entirely. Only individual candidate profiles may be scored and
+    delivered.
     """
     individuals = [
         c for c in resolved if is_individual_url(str(c.get("resume_url") or ""))
     ]
-    others = [
-        c for c in resolved if not is_individual_url(str(c.get("resume_url") or ""))
-    ]
-    if len(individuals) >= MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION:
-        return individuals
-    return individuals + others
+    # All batch/listing URLs are dropped - never returned as candidates
+    return individuals
 
 
 def _drop_stale(
@@ -618,10 +765,9 @@ async def resolve_profiles(
       * a fetched listing page with no parseable cards → kept as a last-resort
         board batch entry;
       * a URL whose HTML fetch fails (403/timeout — Render's US IP is blocked by
-        HH) → a category/listing URL is always dropped; for the boards that
+        HH) → a category/listing URL is always dropped; for the four boards that
         block direct scraping from cloud IPs (Avito/SuperJob/Rabota.ru/
-        Zarplata.ru/GorodRabot/Careerist/Profi.ru) the candidate is NEVER
-        dropped — its Google title + snippet
+        Zarplata.ru) the candidate is NEVER dropped — its Google title + snippet
         are preserved (>= BLOCKED_BOARD_MIN_SNIPPET_CHARS characters, no "не
         ищет работу" marker, no stale activity year) so llm_service can score it
         alongside HH.ru candidates; other boards keep the stricter
@@ -635,7 +781,14 @@ async def resolve_profiles(
     and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
     """
     trace = diagnostics.get_trace()
-    targets = [item for item in items[:MAX_RAW_PROFILES] if item.get("resume_url")]
+    targets = [
+        item
+        for item in items[:MAX_RAW_PROFILES]
+        if item.get("resume_url")
+        and not is_banned_listing_or_vacancy_url(str(item["resume_url"]))
+        and not is_listing_url(str(item["resume_url"]))
+        and _is_geographically_valid(item, filters)
+    ]
     if not targets:
         return []
 
@@ -653,7 +806,12 @@ async def resolve_profiles(
 
     def _add(candidate: dict[str, Any]) -> None:
         url = candidate.get("resume_url")
-        if not url or url in seen:
+        if (
+            not url
+            or url in seen
+            or is_banned_listing_or_vacancy_url(str(url))
+            or is_listing_url(str(url))
+        ):
             return
         seen.add(url)
         resolved.append(candidate)
@@ -666,13 +824,11 @@ async def resolve_profiles(
 
         if page is None:
             # HTML enrichment failed (Render's US IP is blocked by HH, or a
-            # timeout). A category/listing URL is always dropped. For the
+            # timeout). A category/listing URL is always dropped. For the four
             # boards that block direct scraping from cloud IPs (Avito/SuperJob/
-            # Rabota.ru/Zarplata.ru/GorodRabot/Careerist/Profi.ru) the candidate
-            # is NEVER dropped: its Google
+            # Rabota.ru/Zarplata.ru) the candidate is NEVER dropped: its Google
             # title + snippet are preserved so llm_service can still score it
-            # alongside HH.ru candidates (>= BLOCKED_BOARD_MIN_SNIPPET_CHARS,
-            # not "не ищет работу", no
+            # alongside HH.ru candidates (>= 35 chars, not "не ищет работу", no
             # stale activity year). Other boards keep the stricter detail bar.
             if trace:
                 trace.enrich_fail += 1
@@ -731,11 +887,12 @@ async def resolve_profiles(
                 _add(card)
             continue
 
+        # Listing URLs that cannot be expanded are COMPLETELY BANNED
+        # (never returned as batch entries - only individual profiles allowed)
         if is_listing_url(url):
-            _add(_board_batch(item, filters))
             if trace:
                 trace.warn(
-                    "enrich", f"подборка без карточек, сохранена как батч: {url}"
+                    "enrich", f"подборка без карточек, полностью отброшена: {url}"
                 )
             continue
 
@@ -752,16 +909,43 @@ async def resolve_profiles(
     resolved = [
         c for c in resolved if not _is_inactive(c.get("title"), c.get("about"))
     ]
-    # Drop zombie resumes (latest activity older than current_year - lookback),
-    # using the server clock so the window rolls forward automatically each year.
-    current_year = datetime.now(timezone.utc).year
+    # Drop zombie/old resumes (older than freshness window or older than 18 months
+    # when an explicit calendar date like careerist 'от 03 Сентября 2024' is present).
+    now = datetime.now(timezone.utc)
+    current_year = now.year
     before_stale = len(resolved)
     resolved = _drop_stale(resolved, current_year)
+    dated_dropped = []
+    for c in resolved:
+        full = _normalise_activity_text(
+            " ".join(str(c.get(f) or "") for f in ("title", "about", "location", "city_text"))
+        )
+        if _is_stale_by_date(full, now):
+            dated_dropped.append(c)
+    if dated_dropped:
+        drop_urls = {c.get("resume_url") for c in dated_dropped}
+        resolved = [c for c in resolved if c.get("resume_url") not in drop_urls]
     if trace and len(resolved) < before_stale:
         trace.warn(
             "enrich",
             "отфильтрованы неактуальные резюме (нет активности с "
-            f"{current_year - STALE_YEAR_LOOKBACK} г.): {before_stale - len(resolved)}",
+            f"{current_year - STALE_YEAR_LOOKBACK} г. / старше {MAX_RESUME_AGE_DAYS} дней): {before_stale - len(resolved)}",
+        )
+    # Strict geographic filter: drop candidates from completely different regions
+    # (e.g., Чебоксары when searching for Якутск). Keep candidates in the target
+    # city or in nearby towns within the same oblast/krai/republic.
+    before_geo = len(resolved)
+    resolved = [
+        c
+        for c in resolved
+        if not is_banned_listing_or_vacancy_url(str(c.get("resume_url") or ""))
+        and not is_listing_url(str(c.get("resume_url") or ""))
+        and _is_geographically_valid(c, filters)
+    ]
+    if trace and len(resolved) < before_geo:
+        trace.warn(
+            "enrich",
+            f"отфильтрованы кандидаты из других регионов: {before_geo - len(resolved)}",
         )
     ordered = _prioritise_profiles(resolved)
     logger.info(

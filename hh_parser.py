@@ -5,8 +5,7 @@ Strategies, in order:
      ``HH-User-Agent`` header and an optional bearer token;
   2. public web search (``hh.ru/search/resume``) as a token-free fallback.
 
-Both strategies always pass ``text={role}`` (the target profession keywords) with
-``search_field="name"`` (match the role in the resume *title*) and
+Both strategies always pass ``text={role}`` (the target profession keywords) and
 sort results by the freshest publication/update date
 (``order_by="publication_time"``), so the direct HH fallback returns genuinely
 fresh, active candidates for the requested role in the requested city rather
@@ -55,7 +54,7 @@ MAX_PHRASES = 2
 def _fallback_role_text(filters: dict[str, Any]) -> str:
     """Role keywords used when no synonym phrase is available for a request.
 
-    Guarantees every direct HH request still searches for ``{role}`` — never an
+    Guarantees every direct HH request still searches for ``{role}`` ? never an
     empty, profession-agnostic query.
     """
     keywords = " ".join(str(k) for k in (filters.get("keywords") or [])).strip()
@@ -83,6 +82,10 @@ async def _resolve_area(
     Russian city or town (Krasnoyarsk, Sochi, Irkutsk, Kazan, small towns ...)
     resolves out of the box; the static dictionary is only an offline fallback
     when the lookup is unavailable. Results (including misses) are cached.
+
+    IMPORTANT: we never fall back to Moscow (1) or Russia-wide (113). If a city
+    was requested but cannot be resolved, callers must skip HH search instead of
+    querying the wrong region.
     """
     if not city:
         return None
@@ -114,14 +117,59 @@ async def _lookup_area(
         logger.info("Area lookup failed for %r: %s", city, exc)
         return None
 
-    for item in data.get("items", []) if isinstance(data, dict) else []:
+    items = data.get("items", []) if isinstance(data, dict) else []
+    if not items:
+        return None
+
+    wanted = cities._normalize(city)
+    is_moscow = cities._canonical(city) == "москва"
+    # Prefer exact/starts-with text match to avoid picking a wrong same-name area.
+    for item in items:
+        raw_id = item.get("id")
+        text = cities._normalize(str(item.get("text") or ""))
+        if raw_id is None or not text or not wanted:
+            continue
+        if (
+            text == wanted
+            or text.startswith(wanted + " ")
+            or text.startswith(wanted + ",")
+            or wanted.startswith(text + " ")
+            or wanted.startswith(text + ",")
+        ):
+            try:
+                area_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            # Never allow Russia-wide (113) or wrong Moscow (1) fallback.
+            if area_id == 113 or (area_id == 1 and not is_moscow):
+                continue
+            return area_id
+
+    # Fallback: first usable item, but never Moscow/Russia defaults.
+    for item in items:
         raw_id = item.get("id")
         if raw_id is None:
             continue
         try:
-            return int(raw_id)
+            area_id = int(raw_id)
         except (TypeError, ValueError):
             continue
+        if area_id in (1, 113):
+            # Only accept 1 when the user actually asked for Moscow.
+            if is_moscow and area_id == 1:
+                return 1
+            continue
+        return area_id
+
+    # If the only match is Moscow and the query is Moscow, allow it.
+    if is_moscow:
+        for item in items:
+            try:
+                area_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if area_id == 1:
+                return 1
     return None
 
 
@@ -143,7 +191,24 @@ async def search_resumes(
 
     session = common.new_session()
     try:
-        area = await _resolve_area(session, cities.recover_city(filters))
+        requested_city = cities.recover_city(filters)
+        area = await _resolve_area(session, requested_city)
+        # If a specific city was requested but we couldn't resolve its area,
+        # do NOT query HH without area (that would be Russia-wide / wrong city).
+        if requested_city and area is None:
+            logger.warning(
+                "HH area not resolved for city %r; skipping HH search to avoid wrong-region results.",
+                requested_city,
+            )
+            return []
+        if requested_city and area in (1, 113) and cities._canonical(requested_city) != "москва":
+            logger.warning(
+                "HH resolved suspicious area=%s for city %r; skipping HH search.",
+                area,
+                requested_city,
+            )
+            return []
+
         for phrase in phrases:
             if len(results) >= limit:
                 break
@@ -178,7 +243,7 @@ async def _search_api(
 
     params: dict[str, Any] = {
         "per_page": min(limit, 25),
-        # Freshest publication/update date first — genuinely fresh, active people.
+        # Freshest publication/update date first ? genuinely fresh, active people.
         "order_by": ORDER_BY_FRESH,
     }
     if phrase:
@@ -210,7 +275,7 @@ async def _search_web(
     area: Optional[int],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scrape the public hh.ru resume search page (freshest role titles first)."""
+    """Scrape the public hh.ru resume search page (freshest role matches first)."""
     if limit <= 0:
         return []
 
@@ -263,7 +328,7 @@ def _parse_web_html(
         results.append(
             {
                 "id": url.rsplit("/", 1)[-1] or common.make_id(url),
-                "name": name or "Кандидат",
+                "name": name or "\u041a\u0430\u043d\u0434\u0438\u0434\u0430\u0442",
                 "title": title or label,
                 "city": city,
                 "salary": None,
@@ -284,7 +349,7 @@ def _map_api_resume(item: dict[str, Any]) -> dict[str, Any]:
     """Map an hh.ru API resume object into our internal candidate shape."""
     first = item.get("first_name")
     last = item.get("last_name")
-    name = " ".join(p for p in (first, last) if p).strip() or "Без имени"
+    name = " ".join(p for p in (first, last) if p).strip() or "\u0411\u0435\u0437 \u0438\u043c\u0435\u043d\u0438"
 
     area = item.get("area") or {}
     salary = item.get("salary") or {}
@@ -294,7 +359,7 @@ def _map_api_resume(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": resume_id or common.make_id(item.get("alternate_url", "")),
         "name": name,
-        "title": item.get("title") or "Без названия",
+        "title": item.get("title") or "\u0411\u0435\u0437 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044f",
         "city": area.get("name"),
         "salary": salary.get("amount"),
         "experience_years": (item.get("total_experience") or {}).get("months"),

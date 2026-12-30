@@ -11,23 +11,17 @@ No individual profile page is fetched here: the aggregator enriches the top
 profiles concurrently, so this parser returns its deduplicated results as soon
 as the concurrent search requests finish.
 
-The four Serper queries use plain natural-language keywords — no ``site:`` or
-``/`` operators, no quoted ``-"..."`` negative operators and no ``tbs`` field, all
-of which free Serper accounts reject ("Query pattern not allowed for free
-accounts"). The request is kept in the minimal, standard API format (``X-API-KEY``
-plus ``Content-Type`` headers, a JSON body with ``q``/``gl``/``hl``/``num``) that
-already returned ``HTTP 200``. Each query asks for up to ``num=25`` results so the
-depth of the crawl never bottlenecks the yield. Recency and inactivity are
-therefore enforced in Python, not at query time: ``_is_relevant`` keeps real
-candidate resumes — for Avito/SuperJob/Rabota/Zarplata/GorodRabot/Careerist/Profi
-any result whose Google title/snippet mentions "резюме", "ищу работу" or "опыт"
-is accepted even when the URL path lacks "/resume/" (Avito profiles live under
-"/predlozheniya_uslug/" or category paths) — and drops category/directory pages
-and employer vacancies ("требуется", "вакансия компании"), while the aggregator
-and ``llm_service`` drop closed ("не ищет работу") resumes, stale zombies older
-than ``current_year - 1`` and unverified category stubs. Together the queries
-cover every supported board. Any non-200 response body is logged verbatim so the exact
-reason for a 400/403 is immediately visible in the production logs.
+The Avito Serper query targets individual resume cards explicitly via
+``site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=`` so Google
+never returns Avito employer vacancies (``/vakansii/``) or paginated listing
+pages. Other queries use plain natural-language keywords. Requests are kept in
+the minimal, standard Serper API format (``X-API-KEY`` header plus a JSON body
+with ``q``/``gl``/``hl``/``num``). Comma-separated ``SERPER_API_KEY(S)`` values
+are rotated automatically on 401/402/403/429 errors. Each query asks for up to
+``num=25`` results. URL-level relevance is also strictly enforced in Python by
+``_is_relevant`` BEFORE enrichment and scoring: ``/vakansii/`` pages, bare
+``/resumes`` directories, bare ``/rezume`` category roots and paginated Avito
+pages are always dropped; only individual resume pages are kept.
 """
 
 import asyncio
@@ -40,7 +34,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from bs4 import BeautifulSoup
 
 import diagnostics
-from config import SERPER_API_KEY
+from config import SERPER_API_KEY, SERPER_API_KEYS
 from parsers import common
 
 logger = logging.getLogger(__name__)
@@ -82,11 +76,16 @@ _NON_HH_BOARD_ROOTS = (
 )
 # Category/directory and employer pages on hh.ru — always dropped so Serper only
 # ever surfaces actual candidate resumes (``/resume/<id>``, ``/rezume/``).
+# Category/directory and employer/vacancy pages ? never treat as candidate resumes.
+# Also ban bare listing directories like /resumes (no individual id) and Avito
+# vacancy pages /vakansii/.
 _EXCLUDED_PATH_MARKERS = (
-    "/resumes/",  # hh.ru category pages (chelyabinsk.hh.ru/resumes/buhgalter-...)
-    "/resume/category-",  # hh.ru category listing
-    "/vakansii/",  # vacancy listings
+    "/vakansii/",  # Avito/other vacancy listings (employer ads) - NEVER a resume
     "/vacancy/",  # employer vacancy pages
+    "/vacancies/",  # employer vacancy pages
+    "/resumes",  # hh.ru category/listing pages (with or without trailing slash)
+    "/resume/category-",  # hh.ru category listing
+    "/rezume/resumes",  # Avito listing helper paths
 )
 # Candidate-side markers proving the page is a real resume of a person looking
 # for work (checked case-insensitively in the Google title + snippet).
@@ -127,30 +126,23 @@ def _role_text(filters: dict[str, Any]) -> str:
 
 
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
-    """Build the concurrent plain-language Serper queries targeting live resumes.
+    """Build Serper queries targeting live resumes.
 
-    Free Serper accounts reject any query that contains ``site:``, ``/`` or quoted
-    ``-"..."`` negative operators ("Query pattern not allowed for free accounts"),
-    so each query is pure natural language using the board's brand name —
-    recency/inactivity are enforced in Python afterwards, never at query time:
+    Avito query uses explicit site/path operators to target individual resume
+    cards (not vacancies or paginated listing pages), per product requirement:
+      ``site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=``
 
-      * Query 1 (HH): ``{role} {city} резюме hh``
-      * Query 2 (Avito): ``{role} {city} резюме авито``
-      * Query 3 (SuperJob + Rabota + Zarplata):
-        ``{role} {city} резюме superjob работа зарплата``
-      * Query 4 (GorodRabot + Careerist + Profi):
-        ``{role} {city} резюме городработ карьерист профи``
-
-    Category/directory URLs are dropped in Python by ``_is_relevant``. Each entry
-    is ``(query, num)``.
+    Other queries use plain natural language for broader compatibility.
+    Category/directory URLs are still dropped in Python by ``_is_relevant``.
+    Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
     raw = [
-        f"{role} {city} резюме hh",
-        f"{role} {city} резюме авито",
-        f"{role} {city} резюме superjob работа зарплата",
-        f"{role} {city} резюме городработ карьерист профи",
+        f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",
+        f"site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=",
+        f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 superjob \u0440\u0430\u0431\u043e\u0442\u0430 \u0437\u0430\u0440\u043f\u043b\u0430\u0442\u0430",
+        f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0433\u043e\u0440\u043e\u0434\u0440\u0430\u0431\u043e\u0442 \u043a\u0430\u0440\u044c\u0435\u0440\u0438\u0441\u0442 \u043f\u0440\u043e\u0444\u0438",
     ]
     return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
 
@@ -171,33 +163,66 @@ def _is_relevant(
 ) -> bool:
     """Accept real candidate resumes, never category/directory or vacancy pages.
 
-    * ``hh.ru`` URLs must not point at category/directory pages (``/resumes/``,
-      ``/resume/category-``) or employer vacancy pages (``/vakansii/``,
-      ``/vacancy/``).
-    * Avito / SuperJob / Rabota.ru / Zarplata.ru / GorodRabot / Careerist /
-      Profi.ru genuine resumes rarely contain ``/resume/`` in the URL path
-      (Avito profiles live under ``/predlozheniya_uslug/`` or plain category
-      paths), so those URLs are NEVER
-      rejected merely because the path lacks ``/resume/``. Instead, any result
-      from those domains whose Google title/snippet mentions ``резюме``,
-      ``ищу работу`` or ``опыт`` — and is not an employer job ad (``требуется``,
-      ``вакансия компании``) — is accepted. When no title/snippet is available
-      (e.g. DuckDuckGo anchor-only hits) the URL alone decides: only the
-      employer-vacancy path markers exclude a non-HH board URL.
+    Hard bans (checked before any accept logic):
+    - any URL containing /vakansii/ (employer vacancy pages/listings)
+    - any URL that is a bare /resumes directory/category page (no individual id)
+    - Avito pagination/listing URLs (?p=, /rezume without an individual card path)
+
+    HH URLs must point to an individual resume (or at least not a banned listing).
+    Non-HH boards are accepted based on resume-like text evidence in title/snippet.
     """
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
     path = parsed.path.lower()
+    full = (url or "").lower()
     root = _board_root_for(host)
     if root is None:
         return False
+
+    # Hard global bans: vacancy pages and bare listing directories.
+    if "/vakansii/" in path:
+        return False
+    # Bare /resumes directory (category/listing) - no individual resume id.
+    if re.search(r"/resumes/?(?:$|[?#])", path):
+        return False
+    # Avito: only individual resume cards like /<city>/rezume/<slug>_<id>
+    if _host_matches(host, "avito.ru"):
+        if "/rezume" in path:
+            # Reject paginated listing pages (?p=, &p=)
+            if "?p=" in full or "&p=" in full:
+                return False
+            # Reject bare /rezume or /rezume/ listing roots (category pages)
+            if re.search(r"/rezume/?$", path):
+                return False
+            # Accept individual resume card paths like /<city>/rezume/<slug>_<id>
+            if re.search(r"/rezume/[\w\-]{3,}", path):
+                # Still reject explicit employer-ad title/snippet markers
+                text = f"{title or ''} {snippet or ''}".lower()
+                return not any(m in text for m in _EMPLOYER_AD_MARKERS)
+            return False
+        # Non-resume Avito pages are not candidate resume cards.
+        return False
+
     if root == "hh.ru":
-        return not any(marker in path for marker in _EXCLUDED_PATH_MARKERS)
+        if any(marker in path for marker in _EXCLUDED_PATH_MARKERS):
+            return False
+        # Only individual resume pages /resume/<id>, never bare /resume or listings.
+        return bool(
+            re.search(
+                r"/resume/(?!(?:search|resumes|list|index|category-)\b)[\w\-]{3,}",
+                path,
+            )
+        )
+
     # Non-HH boards: text evidence wins whenever it is present.
     if title or snippet:
+        combined = f"{title or ''} {snippet or ''}".lower()
+        listing_markers = ("\u0440\u0435\u0437\u044e\u043c\u0435 \u0432", "\u043d\u0430\u0439\u0442\u0438 \u0440\u0435\u0437\u044e\u043c\u0435", "\u043f\u043e\u0434\u0431\u043e\u0440\u043a\u0430", "\u0432\u0430\u043a\u0430\u043d\u0441\u0438\u0438", "\u043a\u0430\u0442\u0430\u043b\u043e\u0433 \u0440\u0435\u0437\u044e\u043c\u0435")
+        if any(marker in combined for marker in listing_markers):
+            return False
         return _looks_like_resume(title, snippet)
+    # No text evidence: reject obvious vacancy/listing paths.
     return not any(marker in path for marker in _EMPLOYER_PATH_MARKERS)
-
 
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
@@ -212,7 +237,7 @@ async def search_resumes(
     returned nothing; both cases are recorded in the diagnostics trace.
     """
     trace = diagnostics.get_trace()
-    if SERPER_API_KEY:
+    if SERPER_API_KEYS or SERPER_API_KEY:
         serper_results = await _serper_search(filters, limit)
         if serper_results:
             return serper_results[:limit]
@@ -224,30 +249,52 @@ async def search_resumes(
     return (await _public_search(filters, limit))[:limit]
 
 
+_SERPER_KEY_INDEX = 0
+
+
+def _serper_keys() -> list[str]:
+    keys = list(SERPER_API_KEYS) or ([SERPER_API_KEY] if SERPER_API_KEY else [])
+    return [k.strip() for k in keys if k and k.strip()]
+
+
 async def _serper_query(
     session: common.aiohttp.ClientSession, query: str, num: int
 ) -> dict[str, Any]:
     """POST a single query to Serper and return its JSON payload.
 
-    The request uses the minimal, standard Serper format that free accounts
-    accept: an ``X-API-KEY`` header plus a strict JSON body containing only
-    ``q``/``gl``/``hl``/``num`` (no ``tbs`` field, no quoted ``-"..."`` operator —
-    both are rejected with "Query pattern not allowed for free accounts"). Whenever
-    the response is not HTTP 200 the full body is logged verbatim, so the exact
-    reason for a 400/403 is visible in the Render logs instead of just the status
-    code.
+    Supports comma-separated SERPER_API_KEY(S) rotation on 401/402/403/429/quota
+    errors, advancing a shared key pointer so subsequent queries skip exhausted
+    keys. The request uses the minimal, standard Serper format: an ``X-API-KEY``
+    header plus a JSON body containing only ``q``/``gl``/``hl``/``num``.
     """
-    headers = {
-        "X-API-KEY": SERPER_API_KEY.strip(),
-        "Content-Type": "application/json",
-    }
+    global _SERPER_KEY_INDEX
+    keys = _serper_keys()
+    if not keys:
+        raise RuntimeError("SERPER_API_KEY is not configured")
+
     payload = {"q": query, "gl": "ru", "hl": "ru", "num": num}
-    async with session.post(SERPER_URL, headers=headers, json=payload) as resp:
-        body = await resp.text()
-        if resp.status != 200:
+    last_error: Optional[Exception] = None
+    start = _SERPER_KEY_INDEX % len(keys)
+    for offset in range(len(keys)):
+        idx = (start + offset) % len(keys)
+        key = keys[idx]
+        headers = {
+            "X-API-KEY": key,
+            "Content-Type": "application/json",
+        }
+        async with session.post(SERPER_URL, headers=headers, json=payload) as resp:
+            body = await resp.text()
+            if resp.status == 200:
+                try:
+                    return json.loads(body)
+                except (ValueError, TypeError) as exc:
+                    logger.error("Serper returned invalid JSON: %s | body=%s", exc, body[:300])
+                    raise RuntimeError(f"Serper invalid JSON: {exc}") from exc
+
             logger.error(
-                "Serper query failed -> HTTP %s | query=%r | body=%s",
+                "Serper query failed -> HTTP %s | key_index=%s | query=%r | body=%s",
                 resp.status,
+                idx,
                 query,
                 body[:500],
             )
@@ -255,15 +302,19 @@ async def _serper_query(
             if trace is not None:
                 trace.error(
                     "serper",
-                    f"query={query!r} -> HTTP {resp.status}: {body[:200]}",
+                    f"query={query!r} -> HTTP {resp.status} (key {idx + 1}/{len(keys)}): {body[:200]}",
                 )
-            raise RuntimeError(f"Serper HTTP {resp.status}")
-    try:
-        return json.loads(body)
-    except (ValueError, TypeError) as exc:
-        logger.error("Serper returned invalid JSON: %s | body=%s", exc, body[:300])
-        raise RuntimeError(f"Serper invalid JSON: {exc}") from exc
 
+            last_error = RuntimeError(f"Serper HTTP {resp.status}")
+            # Rotate on rate-limit/quota/auth/payment errors; otherwise fail fast.
+            if resp.status in (401, 402, 403, 429):
+                _SERPER_KEY_INDEX = (idx + 1) % len(keys)
+                continue
+            raise last_error
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("Serper request failed")
 
 async def _serper_search(
     filters: dict[str, Any], limit: int

@@ -9,25 +9,62 @@ All requests use JSON mode and defensive parsing (incl. markdown code-fence
 stripping) so a malformed model response can never crash the bot.
 """
 
+import asyncio
 import json
 import logging
 import re
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from openai import AsyncOpenAI
 
 import diagnostics
 from config import (
     LLM_API_KEY,
+    LLM_API_KEYS,
     LLM_BASE_URL,
     LLM_MODEL,
     MAX_CANDIDATES,
     PARTIAL_CANDIDATE_SCORE,
 )
+from parsers import cities
 
 logger = logging.getLogger(__name__)
 
-_client = AsyncOpenAI(api_key=LLM_API_KEY or "missing", base_url=LLM_BASE_URL)
+_LLM_KEYS: list[str] = list(LLM_API_KEYS) or ([LLM_API_KEY] if LLM_API_KEY else [])
+_llm_key_index = 0
+_llm_key_lock = asyncio.Lock()
+# Protect against burst traffic / provider RPM+TPM spikes.
+_LLM_SEMAPHORE = asyncio.Semaphore(3)
+
+
+def _current_llm_key() -> str:
+    if not _LLM_KEYS:
+        return "missing"
+    return _LLM_KEYS[_llm_key_index % len(_LLM_KEYS)]
+
+
+def _build_llm_client(api_key: str) -> AsyncOpenAI:
+    return AsyncOpenAI(api_key=api_key or "missing", base_url=LLM_BASE_URL)
+
+
+_client = _build_llm_client(_current_llm_key())
+
+
+async def _rotate_llm_key(reason: str) -> Optional[str]:
+    """Switch to the next LLM key. Returns new key or None if no alternative."""
+    global _client, _llm_key_index
+    async with _llm_key_lock:
+        if len(_LLM_KEYS) <= 1:
+            return None
+        current = _current_llm_key()
+        _llm_key_index = (_llm_key_index + 1) % len(_LLM_KEYS)
+        new_key = _current_llm_key()
+        if new_key == current:
+            return None
+        _client = _build_llm_client(new_key)
+        logger.warning("Rotated LLM API key after %s (index=%s).", reason, _llm_key_index)
+        return new_key
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z0-9]*\s*|\s*```$")
 
@@ -69,6 +106,16 @@ _SCORE_SYSTEM_PROMPT = (
     "\"курьер\") strictly exclude overqualified management and executive profiles such as "
     "\"директор ресторана\", \"управляющий\" or \"руководитель отдела\" — give them a score of 1, "
     "even if their experience looks impressive. "
+    "RESIDENCE RULE (STRICT, NON-NEGOTIABLE): only output candidates who CURRENTLY reside in the "
+    "requested target city or its immediate commuter suburbs. If a candidate's actual/current "
+    "city of residence is a different city (even in the same oblast/region but >150 km away, e.g. "
+    "Братск/Усть-Илимск/Бодайбо/Тайшет/Нижнеудинск/Тулун when searching for Иркутск, Норильск when "
+    "searching for Красноярск, Магнитогорск when searching for Челябинск) you MUST give score 1 "
+    "and exclude them, even if they write \"готов к переезду\" to the target city. A relocation "
+    "willingness is NOT current residence and NEVER makes a distant candidate local. Only immediate "
+    "commuter suburbs of the target city (e.g. Ангарск, Шелехов, Усолье-Сибирское, Черемхово, "
+    "Слюдянка, Байкальск for Иркутск; Железногорск, Дивногорск, Сосновоборск for Красноярск; "
+    "Копейск, Миасс for Челябинск) count as local. "
     "Only ever output candidates with a score of 5 or higher; never pad the list with unrelated "
     "profiles. If no candidate is genuinely relevant, return an empty \"candidates\" list. "
     "SELECTION RULE: act as a senior executive recruiter and select ONLY the "
@@ -79,11 +126,8 @@ _SCORE_SYSTEM_PROMPT = (
     "practical skills above those with only a bare job title; "
     "2) length and stability of relevant experience — reward long, stable tenure and penalise "
     "frequent 1-2 month job-hopping; "
-    "3) local residence in the requested city or its region — strongly prefer candidates who "
-    "already live in the target city, and treat suburbs and smaller towns inside the SAME "
-    "oblast/krai/region (e.g. Кунашак or Копейск when searching for Челябинск) as valid local "
-    "residents with NO location penalty, mentioning the town name neutrally; only mark down "
-    "candidates from a different region or those merely \"willing to relocate\"; "
+    "3) current local residence in the requested city or its immediate commuter suburbs only — "
+    "NEVER accept distant candidates who merely state willingness to relocate; "
     "4) salary fit — when the employer specified a salary cap, prioritise candidates within "
     "budget; when the salary filter is null/absent, ignore price completely and rank purely on "
     "skills, tenure stability and local fit. "
@@ -191,12 +235,106 @@ def is_overqualified(resume: dict[str, Any]) -> bool:
     return any(marker in haystack for marker in _EXECUTIVE_MARKERS)
 
 
+_BANNED_RESUME_PATH_RE = re.compile(
+    r"/vakansii(?:/|$)|/vacanc(?:y|ies)(?:/|$)|/resumes/?$",
+    re.IGNORECASE,
+)
+
+
+def _is_banned_resume_url(resume: dict[str, Any]) -> bool:
+    """True for /vakansii/ employer pages and bare /resumes directory URLs."""
+    url = str(resume.get("resume_url") or "")
+    if not url:
+        return True
+    parsed = urlparse(url)
+    path = (parsed.path or "").lower()
+    if _BANNED_RESUME_PATH_RE.search(path):
+        return True
+    full = url.lower()
+    if "avito.ru" in (parsed.hostname or "").lower():
+        if "/rezume" in path and ("?p=" in full or "&p=" in full):
+            return True
+        if re.search(r"/rezume/?$", path):
+            return True
+    return False
+
+
 def _is_inactive(resume: dict[str, Any]) -> bool:
     """True when a resume states the candidate is not job-hunting."""
     haystack = _normalise_ws(
         " ".join(str(resume.get(field) or "") for field in ("title", "about"))
     ).lower()
     return _INACTIVE_MARKER in haystack
+
+
+_RELOCATION_RE = re.compile(
+    r"(готов[а]?\s+к\s+переезду|переезд[ауе]?|релокац|relocat|готов[а]?\s+переехать|рассматрива\w+\s+переезд)",
+    re.IGNORECASE,
+)
+
+
+def _is_geographically_valid(
+    resume: dict[str, Any], filters: dict[str, Any]
+) -> bool:
+    """Check if a candidate actually lives in the requested city/region.
+
+    Strict rules:
+    - Keep candidates whose actual residence is the target city or a nearby
+      town/suburb within the SAME oblast/krai/republic (e.g. suburbs of Irkutsk
+      or Krasnoyarsk).
+    - Drop candidates whose actual residence is a distant city/region (e.g.
+      Moscow or Kaliningrad when searching for Irkutsk/Krasnoyarsk), even if
+      they say "ready to relocate" (including when the target city is not named).
+    - Never trust a parser-stamped ``city`` field equal to the target city blindly:
+      always cross-check the profile/snippet text for a distant residence city.
+    """
+    target_city = filters.get("city")
+    if not target_city:
+        return True
+
+    text = _normalise_ws(
+        " ".join(
+            str(resume.get(field) or "")
+            for field in ("title", "about", "location", "city_text")
+        )
+    )
+    lowered = text.lower()
+    candidate_city = (resume.get("city") or "").strip() or None
+    residence_city = cities.extract_residence_city(text)
+
+    # 1. Explicit residence found in the profile/snippet text is the strongest signal.
+    if residence_city:
+        return cities.is_same_region_or_suburb(target_city, residence_city)
+
+    # 2. Structured city field that differs from target city is real candidate data
+    #    (e.g. HH API area.name) — verify it is local/same-region, never distant.
+    target_canon = cities._canonical(target_city)
+    if candidate_city and cities._canonical(candidate_city) != target_canon:
+        return cities.is_same_region_or_suburb(target_city, candidate_city)
+
+    # 3. Here candidate_city is empty or equal to target_city. Note that Serper and
+    #    HH-web parsers stamp item["city"] = target city on every hit, so inspect
+    #    the actual snippet/title text. Ignore relocation-destination mentions
+    #    ("готов к переезду в Иркутск") as proof of local residence.
+    mentioned = cities.extract_all_cities(text, exclude_relocation_targets=True)
+    local_mentions = [
+        c for c in mentioned if cities.is_same_region_or_suburb(target_city, c)
+    ]
+    distant_mentions = [
+        c for c in mentioned if not cities.is_same_region_or_suburb(target_city, c)
+    ]
+
+    # Candidate mentions a distant city and no non-relocation local city anywhere:
+    # e.g. "Москва, готов к переезду в Иркутск" or "Калининград. Готов к переезду" -> drop.
+    if distant_mentions and not local_mentions:
+        return False
+
+    # Pure relocation claim without local residence proof and without a structured
+    # city field -> unknown actual residence, drop conservatively.
+    if _RELOCATION_RE.search(lowered) and not local_mentions and not candidate_city:
+        return False
+
+    return True
 
 
 def _strip_code_fences(text: str) -> str:
@@ -270,8 +408,24 @@ def _extract_content(response: Any) -> str:
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
-    """True when the provider rejected the request with HTTP 413 or 429."""
-    return getattr(exc, "status_code", None) in (413, 429)
+    """True when the provider rejected the request with HTTP 413/429/402/quota errors."""
+    status = getattr(exc, "status_code", None)
+    if status in (402, 413, 429):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "quota",
+            "insufficient_quota",
+            "insufficient quota",
+            "tokens per minute",
+            "requests per minute",
+        )
+    )
 
 
 async def _create_completion(
@@ -281,7 +435,11 @@ async def _create_completion(
     *,
     json_mode: bool,
 ) -> str:
-    """Run one chat completion call and return the assistant content string."""
+    """Run one chat completion call and return the assistant content string.
+
+    Uses a semaphore to cap concurrent LLM calls and rotates API keys on
+    429/402/quota errors when multiple keys are configured.
+    """
     kwargs: dict[str, Any] = {
         "model": model,
         "temperature": temperature,
@@ -289,8 +447,25 @@ async def _create_completion(
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
-    response = await _client.chat.completions.create(**kwargs)
-    return _extract_content(response)
+
+    attempts = max(1, len(_LLM_KEYS))
+    last_exc: Optional[BaseException] = None
+    for attempt in range(attempts):
+        try:
+            async with _LLM_SEMAPHORE:
+                response = await _client.chat.completions.create(**kwargs)
+            return _extract_content(response)
+        except Exception as exc:  # noqa: BLE001 - rotate on quota/rate-limit
+            last_exc = exc
+            if not _is_rate_limit_error(exc):
+                raise
+            rotated = await _rotate_llm_key(f"{getattr(exc, 'status_code', 'quota/rate-limit')}")
+            if not rotated or attempt == attempts - 1:
+                raise
+            logger.info("Retrying LLM request with rotated key (attempt %s/%s).", attempt + 2, attempts)
+    if last_exc is not None:
+        raise last_exc
+    return 
 
 
 async def _chat_with_fallback(
@@ -358,7 +533,7 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
             LLM_MODEL, messages, temperature, json_mode=True
         )
         if trace is not None:
-            trace.llm_primary = "успешно (JSON mode)"
+            trace.llm_primary = "ok (JSON mode)"
         return content
     except Exception as exc:  # noqa: BLE001 - provider may not support JSON mode
         if trace is not None:
@@ -490,6 +665,16 @@ async def score_resumes(
     if not raw_resumes:
         return []
 
+    # Strict geographic filter: drop candidates from completely different regions
+    # (e.g., Чебоксары when searching for Якутск). Keep candidates in the target
+    # city or in nearby towns within the same oblast/krai/republic.
+    raw_resumes = [
+        r for r in raw_resumes
+        if _is_geographically_valid(r, filters) and not _is_banned_resume_url(r)
+    ]
+    if not raw_resumes:
+        return []
+
     resumes = raw_resumes[:MAX_SCORED_RESUMES]
     by_id = {str(resume.get("id")): resume for resume in resumes}
     payload = {"filters": filters, "candidates": _compact_resumes(resumes)}
@@ -538,18 +723,38 @@ async def score_resumes(
             continue
         accepted.append(_build_card(resume, item, score))
 
-    # Generic category/listing cards ("Подборка актуальных резюме") are BANNED
-    # whenever vetted individual candidates survive: a paying business wants
-    # people, not search-page links. They are kept only as a last-resort verified
-    # backup (score 6) when no individual candidate was accepted at all, so the
-    # search never returns 0 results while real board listings exist.
+    # Generic category/listing cards ("Подборка актуальных резюме") are COMPLETELY
+    # BANNED - a paying business wants vetted people, not search-page links.
+    # No fallback to board batch cards is provided; if no individual candidates
+    # survive scoring, return an empty list rather than a search link.
     board_ids = {str(r.get("id")) for r in resumes if r.get("is_board_batch")}
-    has_individual = any(str(c.get("id")) not in board_ids for c in accepted)
     accepted = [c for c in accepted if str(c.get("id")) not in board_ids]
-    if board_ids and not has_individual:
-        for resume in resumes:
-            if resume.get("is_board_batch"):
-                accepted.append(_board_batch_card(resume))
+
+    # Multi-board diversity: cap a single board at max 2 slots when valid
+    # individual candidates exist on other boards. This ensures results come
+    # from multiple platforms instead of just one (e.g., not all from SuperJob).
+    if len(accepted) > 2:
+        # Count candidates per board
+        board_counts: dict[str, int] = {}
+        for c in accepted:
+            source = str(c.get("source") or "unknown")
+            board_counts[source] = board_counts.get(source, 0) + 1
+
+        # If any board has more than 2 candidates and there are candidates
+        # from other boards, apply the cap
+        total_boards = len(board_counts)
+        if total_boards > 1:
+            balanced: list[dict[str, Any]] = []
+            per_board_taken: dict[str, int] = {}
+            # Sort by score first, then enforce diversity
+            accepted_sorted = sorted(accepted, key=lambda c: c["score"], reverse=True)
+            for c in accepted_sorted:
+                source = str(c.get("source") or "unknown")
+                taken = per_board_taken.get(source, 0)
+                if taken < 2:
+                    balanced.append(c)
+                    per_board_taken[source] = taken + 1
+            accepted = balanced
 
     accepted.sort(key=lambda c: c["score"], reverse=True)
     return accepted[:MAX_CANDIDATES]
