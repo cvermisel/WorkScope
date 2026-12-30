@@ -11,10 +11,10 @@ No individual profile page is fetched here: the aggregator enriches the top
 profiles concurrently, so this parser returns its deduplicated results as soon
 as the concurrent search requests finish.
 
-The Avito Serper query targets individual resume cards explicitly via
-``site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=`` so Google
-never returns Avito employer vacancies (``/vakansii/``) or paginated listing
-pages. Other queries use plain natural-language keywords. Requests are kept in
+The Avito Serper query uses plain natural-language keywords
+(``{role} {city} резюме авито``) because free Serper accounts reject ``site:``
+and ``-inurl:`` operators. Employer vacancies (``/vakansii/``) and paginated
+listing pages are instead filtered out strictly in Python. Requests are kept in
 the minimal, standard Serper API format (``X-API-KEY`` header plus a JSON body
 with ``q``/``gl``/``hl``/``num``). Comma-separated ``SERPER_API_KEY(S)`` values
 are rotated automatically on 401/402/403/429 errors. Each query asks for up to
@@ -128,19 +128,17 @@ def _role_text(filters: dict[str, Any]) -> str:
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     """Build Serper queries targeting live resumes.
 
-    Avito query uses explicit site/path operators to target individual resume
-    cards (not vacancies or paginated listing pages), per product requirement:
-      ``site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=``
-
-    Other queries use plain natural language for broader compatibility.
-    Category/directory URLs are still dropped in Python by ``_is_relevant``.
+    All queries use plain natural-language keywords for free Serper accounts
+    (``site:`` / ``-inurl:`` operators are rejected with HTTP 400). Avito results
+    are filtered strictly in Python by ``_is_relevant`` so vacancies
+    (``/vakansii/``), directory pages and paginated listings are dropped.
     Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
     raw = [
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",
-        f"site:avito.ru/*/rezume/* {role} {city} -inurl:/vakansii/ -inurl:?p=",
+        f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0430\u0432\u0438\u0442\u043e",
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 superjob \u0440\u0430\u0431\u043e\u0442\u0430 \u0437\u0430\u0440\u043f\u043b\u0430\u0442\u0430",
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0433\u043e\u0440\u043e\u0434\u0440\u0430\u0431\u043e\u0442 \u043a\u0430\u0440\u044c\u0435\u0440\u0438\u0441\u0442 \u043f\u0440\u043e\u0444\u0438",
     ]
