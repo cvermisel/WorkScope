@@ -1074,8 +1074,14 @@ async def run_auto_radar(bot: Bot) -> None:
         )
         sent = 0
         for candidate in strong:
+            if sent >= AUTO_RADAR_MAX_CANDIDATES:
+                break
             url = str(candidate.get("resume_url") or "").strip()
             if not url:
+                continue
+            # Atomically claim the URL FIRST (ON CONFLICT DO NOTHING) so already
+            # delivered candidates are skipped and concurrent runs never repeat.
+            if not await db.mark_resume_sent(user_id, url):
                 continue
             try:
                 text, markup = _candidate_card_content(sent + 1, candidate)
@@ -1083,7 +1089,6 @@ async def run_auto_radar(bot: Bot) -> None:
             except Exception as exc:  # noqa: BLE001 - keep other deliveries alive
                 logger.warning("Auto-radar delivery failed for %s: %s", user_id, exc)
                 continue
-            await db.mark_resume_sent(user_id, url)
             sent += 1
             if sent >= AUTO_RADAR_MAX_CANDIDATES:
                 break
