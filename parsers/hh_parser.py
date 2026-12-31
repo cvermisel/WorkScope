@@ -41,8 +41,40 @@ ORDER_BY_FRESH = "publication_time"
 
 # Search the resume *title* (profession name) field so fallback resumes are
 # fresh candidates specifically carrying {role} in their title, not resumes that
-# merely mention the words somewhere in the body.
+# merely mention the words somewhere in the body. PVZ roles relax this below.
 SEARCH_FIELD_NAME = "name"
+
+# PVZ roles search BOTH the title and the resume body/description so candidates
+# titled "Продавец-кассир", "Администратор" or "Менеджер по работе с клиентами"
+# whose body mentions ПВЗ / Wildberries / Ozon are not excluded by title-only search.
+PVZ_SEARCH_FIELDS = ("name", "description")
+
+# Official HH JSON API /resumes field-scope triad (text.field / text.logic /
+# text.period — HH ignores the web-only ``search_field`` query argument).
+PVZ_API_TEXT_FIELD = "everywhere"
+PVZ_API_TEXT_LOGIC = "all"
+PVZ_API_TEXT_PERIOD = "all_time"
+
+
+def is_pvz_role(role: Any) -> bool:
+    """Case-insensitive check for ПВЗ / WB / Wildberries / Ozon / Яндекс Маркет roles."""
+    return common.is_pvz_role(role)
+
+
+def _apply_search_scope(
+    params: dict[str, Any], filters: dict[str, Any], *, is_api: bool
+) -> None:
+    """Set title-only scope for normal roles, relaxed title+body scope for PVZ."""
+    if not common.is_pvz_filters(filters):
+        params["search_field"] = SEARCH_FIELD_NAME
+        return
+    if is_api:
+        # HH API requires the full text.* triad together with text.
+        params["text.field"] = PVZ_API_TEXT_FIELD
+        params["text.logic"] = PVZ_API_TEXT_LOGIC
+        params["text.period"] = PVZ_API_TEXT_PERIOD
+    else:
+        params["search_field"] = list(PVZ_SEARCH_FIELDS)
 
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
@@ -179,10 +211,10 @@ async def search_resumes(
     """Search hh.ru resumes across all synonym phrases via API and/or web.
 
     Every request carries ``text={role}`` (the synonym phrase, falling back to
-    the raw role keywords so the query is never empty/profession-agnostic),
-    ``search_field=name`` (role matched in the resume title) and
+    the raw role keywords so the query is never empty/profession-agnostic) and
     ``order_by=publication_time`` so the fallback surfaces the freshest active
-    candidates for the target role in the target city.
+    candidates for the target role in the target city. Non-PVZ roles keep
+    ``search_field=name``; PVZ roles relax matching to title + resume body.
     """
     phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
     fallback_role = _fallback_role_text(filters)
@@ -248,8 +280,8 @@ async def _search_api(
     }
     if phrase:
         params["text"] = phrase
-        # Match the role in the resume title so fallbacks are role-specific.
-        params["search_field"] = SEARCH_FIELD_NAME
+        # Title-only for non-PVZ roles; relaxed to title+body for PVZ roles.
+        _apply_search_scope(params, filters, is_api=True)
     if area is not None:
         params["area"] = area
 
@@ -285,8 +317,8 @@ async def _search_web(
     }
     if phrase:
         params["text"] = phrase
-        # Same title-field targeting on the web endpoint as on the JSON API.
-        params["search_field"] = SEARCH_FIELD_NAME
+        # Title-only for non-PVZ roles; title+description for PVZ on web search.
+        _apply_search_scope(params, filters, is_api=False)
     if area is not None:
         params["area"] = area
 
@@ -310,6 +342,7 @@ def _parse_web_html(
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
     city = filters.get("city")
+    is_pvz = common.is_pvz_filters(filters)
 
     for anchor in soup.select('a[href*="/resume/"]'):
         href = anchor.get("href") or ""
@@ -323,6 +356,16 @@ def _parse_web_html(
         if not label or len(label) < 3:
             continue
 
+        # For PVZ searches keep the card snippet too, so a PVZ mention sitting in
+        # the snippet/body (not the title) survives failed HTML enrichment.
+        about = None
+        if is_pvz:
+            container = anchor.find_parent(attrs={"data-qa": "serp-item"})
+            if container is None:
+                container = anchor.find_parent("div")
+            if container is not None:
+                about = common.clean_text(container.get_text(" "))
+
         seen.add(url)
         name, title = common.split_name_and_title(label)
         results.append(
@@ -334,7 +377,7 @@ def _parse_web_html(
                 "salary": None,
                 "experience_years": None,
                 "skills": [],
-                "about": None,
+                "about": about,
                 "resume_url": url,
                 "source": SOURCE,
             }

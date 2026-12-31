@@ -321,17 +321,28 @@ def _snippet_has_stale_year(text: Any) -> bool:
     return False
 
 
-def _stub_survives_failed_enrichment(item: dict[str, Any]) -> bool:
+# Minimum snippet length for a PVZ-role stub that explicitly mentions PVZ/WB/Ozon
+# in its snippet/body (relaxed bar so snippet-only PVZ evidence is not dropped).
+MIN_PVZ_SNIPPET_CHARS = 20
+
+
+def _stub_survives_failed_enrichment(
+    item: dict[str, Any], filters: Optional[dict[str, Any]] = None
+) -> bool:
     """Decide whether a snippet-only stub may reach the LLM after a failed fetch.
 
     * listing/category URLs are still dropped (never a blind listing link);
     * inactive candidates ("не ищет работу") are dropped everywhere;
+    * for PVZ roles ONLY, title-only matching is relaxed: a candidate whose
+      snippet/body mentions ПВЗ / Wildberries / Ozon / Яндекс Маркет etc. is kept
+      with ``MIN_PVZ_SNIPPET_CHARS`` characters even if its title is
+      "Продавец-кассир", "Администратор" or "Менеджер по работе с клиентами";
     * for the four boards that block direct HTML (Avito/SuperJob/Rabota/Zarplata)
       the Google title + snippet is preserved whenever it carries at least
       ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and shows no stale activity
       year — these candidates would otherwise ALL vanish because their pages can
       never be fetched from a cloud IP;
-    * every other board keeps the stricter ``MIN_ENRICHED_CHARS`` bar.
+    * every other non-PVZ case keeps the stricter ``MIN_ENRICHED_CHARS`` bar.
     """
     url = str(item.get("resume_url") or "")
     if is_listing_url(url):
@@ -341,13 +352,18 @@ def _stub_survives_failed_enrichment(item: dict[str, Any]) -> bool:
     ).lower()
     if _INACTIVE_MARKER in text:
         return False
+    if _snippet_has_stale_year(text):
+        return False
+    if filters is not None and common.is_pvz_filters(filters):
+        if common.is_pvz_profile_match(item.get("title"), item.get("about")):
+            return _candidate_detail_chars(item) >= MIN_PVZ_SNIPPET_CHARS
     if _is_blocked_board_url(url):
         if _candidate_detail_chars(item) < BLOCKED_BOARD_MIN_SNIPPET_CHARS:
             return False
-        return not _snippet_has_stale_year(text)
+        return True
     if _candidate_detail_chars(item) < MIN_ENRICHED_CHARS:
         return False
-    return not _snippet_has_stale_year(text)
+    return True
 
 
 _RELOCATION_RE = re.compile(
@@ -898,7 +914,7 @@ async def resolve_profiles(
             # stale activity year). Other boards keep the stricter detail bar.
             if trace:
                 trace.enrich_fail += 1
-            if not _stub_survives_failed_enrichment(item):
+            if not _stub_survives_failed_enrichment(item, filters):
                 if trace:
                     trace.warn(
                         "enrich",

@@ -156,16 +156,25 @@ def _role_text(filters: dict[str, Any]) -> str:
     return keywords.strip()
 
 
+def is_pvz_role(role: Any) -> bool:
+    """Case-insensitive check for ПВЗ / WB / Wildberries / Ozon / Яндекс Маркет roles."""
+    return common.is_pvz_role(role)
+
+
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     """Build Serper queries targeting live resumes.
 
-    All queries use plain natural-language keywords for free Serper accounts
-    (``site:`` / ``-inurl:`` operators are rejected with HTTP 400). Avito results
-    are filtered strictly in Python by ``_is_relevant`` so vacancies
-    (``/vakansii/``), directory pages and paginated listings are dropped.
-    Each entry is ``(query, num)``.
+    Non-PVZ queries use plain natural-language keywords for free Serper accounts
+    (``site:`` / ``-inurl:`` operators are rejected with HTTP 400). For PVZ roles
+    ONLY, the role part expands to the PVZ synonym OR-group so matching resumes
+    surface even when titled "Продавец-кассир" or "Администратор" with PVZ duties
+    in the snippet/body. Avito results are filtered strictly in Python by
+    ``_is_relevant`` so vacancies (``/vakansii/``), directory pages and paginated
+    listings are dropped. Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
+    if is_pvz_role(role):
+        role = common.pvz_query_role(role)
     city = str(filters.get("city") or "").strip()
     raw = [
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",

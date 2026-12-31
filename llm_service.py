@@ -27,7 +27,7 @@ from config import (
     MAX_CANDIDATES,
     PARTIAL_CANDIDATE_SCORE,
 )
-from parsers import cities
+from parsers import cities, common
 
 logger = logging.getLogger(__name__)
 
@@ -225,8 +225,39 @@ def _normalise_ws(text: Any) -> str:
     ).strip()
 
 
+# Appended to the scoring system prompt ONLY for PVZ-role searches. Relaxes the
+# title-only relevance requirement so PVZ evidence in the snippet/resume body is
+# treated as a full match, while keeping geo/inactive/catalog/grade bans strict.
+_PVZ_SCORE_SYSTEM_ADDENDUM = (
+    " PVZ ROLE MATCHING RULE (APPLIES ONLY TO THIS PVZ SEARCH AND RELAXES TITLE-ONLY "
+    "MATCHING): the requested role is a pickup-point (ПВЗ) / marketplace delivery "
+    "position (ПВЗ, пункт выдачи, Wildberries/WB, Ozon, Яндекс Маркет, оператор "
+    "выдачи, менеджер по работе с клиентами). Do NOT require ПВЗ or the exact "
+    "requested role name in the candidate's job title: a PVZ keyword appearing in "
+    "the snippet or resume body (\"about\" / summary) is sufficient evidence of "
+    "role match. Specifically ACCEPT candidates whose title is \"Продавец-кассир\", "
+    "\"Продавец\", \"Кассир\", \"Администратор\", \"Менеджер по работе с клиентами\", "
+    "\"Оператор выдачи\" or \"Сотрудник ПВЗ\" when their snippet or body mentions "
+    "ПВЗ, пункт выдачи заказов, выдача заказов, Wildberries, Ozon/Озон, Яндекс Маркет "
+    "or pickup-point work — give these FULL match scores of 7-9 (8-10 with solid "
+    "PVZ/marketplace experience and stable tenure) rather than scoring them 1 as "
+    "an unrelated profession or capping them at 5-6 for a non-exact title. "
+    "All strict rules still apply unchanged: score 1 for 'не ищет работу', "
+    "non-local residence (relocation willingness does not count), catalog/listing "
+    "URLs or titles, and overqualified executives/managers (директор, управляющий, "
+    "руководитель) who do not fit line staff."
+)
+
+
+def is_pvz_role(role: Any) -> bool:
+    """Case-insensitive check for ПВЗ / WB / Wildberries / Ozon / Яндекс Маркет roles."""
+    return common.is_pvz_role(role)
+
+
 def _is_operational_role(filters: dict[str, Any]) -> bool:
     """True when the requested role is line/operational staff."""
+    if common.is_pvz_filters(filters):
+        return True
     text = " ".join(str(k) for k in (filters.get("keywords") or [])).lower()
     if not text:
         text = " ".join(str(k) for k in (filters.get("keywords_list") or [])).lower()
@@ -714,8 +745,11 @@ async def score_resumes(
     user_content = json.dumps(payload, ensure_ascii=False)
 
     model_candidates: list[Any] = []
+    system_prompt = _SCORE_SYSTEM_PROMPT
+    if common.is_pvz_filters(filters):
+        system_prompt += _PVZ_SCORE_SYSTEM_ADDENDUM
     try:
-        content = await _chat_json(_SCORE_SYSTEM_PROMPT, user_content, temperature=0.3)
+        content = await _chat_json(system_prompt, user_content, temperature=0.3)
         parsed = _safe_json(content)
         raw_candidates = parsed.get("candidates")
         if isinstance(raw_candidates, list):
