@@ -252,21 +252,15 @@ PVZ_SYNONYMS: tuple[str, ...] = (
     "менеджер по работе с клиентами",
 )
 
-# Clean plain-text phrases (no OR / parentheses / quotes — Serper free tier
-# rejects boolean syntax with HTTP 400). HH direct search uses the first two.
+# Clean short phrases (no OR / parentheses / quotes). HH direct PVZ search fans
+# out across all four as separate calls (with text.logic=any on the API) so
+# regional cities like Irkutsk return resumes even when candidates write
+# "Wildberries" or "Ozon" instead of the abbreviation "ПВЗ".
 PVZ_PLAIN_PHRASES: tuple[str, ...] = (
     "оператор ПВЗ",
     "пункт выдачи",
-    "администратор ПВЗ",
-)
-
-# Per-platform Serper role parts: all 4 platform groups stay active with plain
-# space-separated keywords only.
-PVZ_SERPER_ROLE_PARTS: tuple[str, str, str, str] = (
-    "оператор ПВЗ Wildberries Ozon",
-    "пункт выдачи продавец Wildberries Ozon",
-    "менеджер пункта выдачи",
-    "администратор ПВЗ",
+    "Wildberries",
+    "Ozon",
 )
 
 # Maximum per-candidate profile/summary text length sent to the LLM.
@@ -353,13 +347,14 @@ def pvz_query_role(role: Any = "") -> str:
     return text or PVZ_PLAIN_PHRASES[0]
 
 
-def pvz_search_phrases(filters: dict[str, Any], limit: int = 3) -> list[str]:
-    """Clean plain phrases for direct HH search on PVZ roles.
+def pvz_search_phrases(filters: dict[str, Any], limit: int = 4) -> list[str]:
+    """Clean short phrases for direct HH search on PVZ roles.
 
-    For HH's default ``limit=2`` returns exactly ``['оператор ПВЗ', 'пункт выдачи']``.
+    Returns up to ``limit`` phrases from ``PVZ_PLAIN_PHRASES``:
+    ``['оператор ПВЗ', 'пункт выдачи', 'Wildberries', 'Ozon']`` for limit >= 4.
     Non-PVZ roles never call this function.
     """
-    return list(PVZ_PLAIN_PHRASES[: max(1, int(limit or 1))])
+    return list(PVZ_PLAIN_PHRASES[: max(1, int(limit or len(PVZ_PLAIN_PHRASES)))])
 
 
 # --- Shared PVZ filtering & cross-site deduplication helpers --------------------
@@ -636,9 +631,14 @@ def is_pvz_filler(item: dict[str, Any]) -> bool:
     words = about.split()
     if not words:
         return True
-    if len(words) <= 2:
-        return True
     if title and len(words) <= 3 and _norm_lower(about) == _norm_lower(title):
+        return True
+    if len(words) <= 2:
+        # A short search-index snippet like "Wildberries" or "ПВЗ Ozon" paired
+        # with a real resume title carries concrete PVZ/brand evidence — it is
+        # NOT an empty 2-word filler card (Serper pre-filter already matched it).
+        if title and has_pvz_mention(about):
+            return False
         return True
     return False
 

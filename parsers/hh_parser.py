@@ -51,8 +51,11 @@ PVZ_SEARCH_FIELDS = ("name", "description")
 
 # Official HH JSON API /resumes field-scope triad (text.field / text.logic /
 # text.period — HH ignores the web-only ``search_field`` query argument).
+# text.logic=any (OR) is essential for regional PVZ searches: with "all" HH
+# demanded BOTH "оператор" AND "ПВЗ" in every resume, returning 0 in cities
+# where candidates write "пункт выдачи" or "Wildberries" instead of "ПВЗ".
 PVZ_API_TEXT_FIELD = "everywhere"
-PVZ_API_TEXT_LOGIC = "all"
+PVZ_API_TEXT_LOGIC = "any"
 PVZ_API_TEXT_PERIOD = "all_time"
 
 
@@ -64,7 +67,7 @@ def is_pvz_role(role: Any) -> bool:
 def _apply_search_scope(
     params: dict[str, Any], filters: dict[str, Any], *, is_api: bool
 ) -> None:
-    """Set title-only scope for normal roles, relaxed title+body scope for PVZ."""
+    """Title-only scope for normal roles; title+body with any-logic for PVZ."""
     if not common.is_pvz_filters(filters):
         params["search_field"] = SEARCH_FIELD_NAME
         return
@@ -75,6 +78,7 @@ def _apply_search_scope(
         params["text.period"] = PVZ_API_TEXT_PERIOD
     else:
         params["search_field"] = list(PVZ_SEARCH_FIELDS)
+        params["logic"] = "any"
 
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
@@ -214,9 +218,16 @@ async def search_resumes(
     the raw role keywords so the query is never empty/profession-agnostic) and
     ``order_by=publication_time`` so the fallback surfaces the freshest active
     candidates for the target role in the target city. Non-PVZ roles keep
-    ``search_field=name``; PVZ roles relax matching to title + resume body.
+    ``search_field=name`` and ``MAX_PHRASES`` synonyms; PVZ roles fan out across
+    four short phrases ("оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon")
+    over title+body with ``text.logic=any`` so regional cities return resumes.
     """
-    phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
+    if common.is_pvz_filters(filters):
+        phrases = common.pvz_search_phrases(
+            filters, limit=len(common.PVZ_PLAIN_PHRASES)
+        ) or [""]
+    else:
+        phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
     fallback_role = _fallback_role_text(filters)
     results: list[dict[str, Any]] = []
     seen: set[str] = set()

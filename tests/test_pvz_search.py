@@ -4,8 +4,9 @@ Covers:
   1. ``is_pvz_role`` case-insensitive detection (ПВЗ, WB/Wildberries, Ozon/Озон,
      Яндекс Маркет) and non-PVZ roles returning False.
   2. Plain-text PVZ queries ONLY (no OR/parentheses/quotes/site:/-inurl:): 4 exact
-     Serper platform templates and clean HH phrases, Serper HTTP 400 key rotation
-     + fallback, while non-PVZ queries stay byte-identical.
+     resume-first Serper templates and 4 clean HH phrases with ``text.logic=any``
+     + separate calls, Serper HTTP 400 key rotation + fallback, and relaxed PVZ
+     pre-filter keeping retail/PVZ resume hits while non-PVZ stays unchanged.
   3. Relaxed title-only matching for PVZ roles:
      - HH direct requests search name+description instead of only ``name``;
      - PVZ snippet/body mentions (incl. "Продавец-кассир", "Администратор",
@@ -98,6 +99,7 @@ def _ensure_module_stubs() -> None:
 _ensure_module_stubs()
 
 import aggregator  # noqa: E402
+import diagnostics  # noqa: E402
 import hh_parser  # noqa: E402
 import llm_service  # noqa: E402
 import search_api_parser  # noqa: E402
@@ -166,10 +168,10 @@ class TestPvzQueryExpansion(unittest.TestCase):
     @staticmethod
     def _expected_plain(city: str) -> list[str]:
         return [
-            f"оператор ПВЗ Wildberries Ozon {city} резюме hh",
-            f"пункт выдачи продавец Wildberries Ozon {city} резюме авито",
-            f"менеджер пункта выдачи {city} резюме superjob работа зарплата",
-            f"администратор ПВЗ {city} резюме городработ карьерист профи",
+            f"резюме оператор ПВЗ {city} hh",
+            f"резюме пункт выдачи {city} авито",
+            f"резюме Wildberries Ozon {city} superjob",
+            f"резюме продавец администратор {city} городработ",
         ]
 
     def _assert_clean_plain(self, query: str):
@@ -220,7 +222,13 @@ class TestPvzQueryExpansion(unittest.TestCase):
             {"city": "Иркутск", "keywords": ["Оператор ПВЗ"]}, limit=2
         )
         self.assertEqual(pvz_phrases, ["оператор ПВЗ", "пункт выдачи"])
-        for phrase in pvz_phrases:
+        pvz_all4 = common.pvz_search_phrases(
+            {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}, limit=4
+        )
+        self.assertEqual(
+            pvz_all4, ["оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon"]
+        )
+        for phrase in pvz_phrases + pvz_all4:
             self._assert_clean_plain(phrase)
 
         self.assertEqual(
@@ -379,24 +387,30 @@ class TestHhTitleOnlyRelaxation(unittest.TestCase):
             self.assertEqual(params.get("search_field"), "name")
             self.assertNotIn("text.field", params)
             self.assertEqual(params.get("order_by"), "publication_time")
+        expected_phrases = {"оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon"}
         for kind, params in pvz_calls:
             self.assertEqual(params.get("order_by"), "publication_time")
+            self.assertEqual(params.get("area"), 64)
             self.assertTrue(params.get("text"))
-            self.assertIn(params["text"], ("оператор ПВЗ", "пункт выдачи"))
+            self.assertIn(params["text"], expected_phrases)
             for forbidden in ("OR", "(", ")", '"', "site:", "-inurl:"):
                 self.assertNotIn(forbidden, params["text"])
             if kind == "api":
-                # Official HH API triad relaxing field scope to everywhere.
+                # Official HH API triad: everywhere + OR logic so multi-word
+                # phrases never return 0 in regional cities like Irkutsk.
                 self.assertEqual(params.get("text.field"), "everywhere")
-                self.assertEqual(params.get("text.logic"), "all")
+                self.assertEqual(params.get("text.logic"), "any")
                 self.assertEqual(params.get("text.period"), "all_time")
             else:
                 sf = params.get("search_field")
                 self.assertNotEqual(sf, "name")
                 self.assertIn("name", sf)
                 self.assertIn("description", sf)
+                self.assertEqual(params.get("logic"), "any")
         api_texts = {p.get("text") for k, p in pvz_calls if k == "api"}
-        self.assertEqual(api_texts, {"оператор ПВЗ", "пункт выдачи"})
+        self.assertEqual(api_texts, expected_phrases)
+        web_texts = {p.get("text") for k, p in pvz_calls if k == "web"}
+        self.assertEqual(web_texts, expected_phrases)
 
     def test_hh_web_parser_keeps_pvz_snippet_only_for_pvz(self):
         class _Node:
@@ -1220,6 +1234,330 @@ class TestPvzAntiGarbage(unittest.TestCase):
             aggregator.common.new_session = orig_session
 
         self.assertEqual([c["id"] for c in out], ["good"])
+
+
+class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
+    @staticmethod
+    def _fake_session_factory():
+        class _Session:
+            async def close(self):
+                pass
+
+        return lambda: _Session()
+
+    def _run_serper_with_organic(self, filters, organic, limit=25):
+        calls = []
+
+        async def fake_serper_query(session, query, num):
+            calls.append(query)
+            if len(calls) == 1:
+                return {"organic": organic}
+            return {"organic": []}
+
+        orig_query = search_api_parser._serper_query
+        orig_session = common.new_session
+        trace = diagnostics.DiagnosticTrace(filters=filters)
+        token = diagnostics.set_trace(trace)
+        search_api_parser._serper_query = fake_serper_query
+        common.new_session = self._fake_session_factory()
+        try:
+            out = asyncio.run(search_api_parser._serper_search(filters, limit))
+        finally:
+            search_api_parser._serper_query = orig_query
+            common.new_session = orig_session
+            diagnostics.reset_trace(token)
+        return out, trace, calls
+
+    def test_serper_keeps_prodavec_kassir_wildberries_for_pvz_ozon_search(self):
+        filters = {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}
+        good = [
+            (
+                "https://hh.ru/resume/abcdef1234567890",
+                "Продавец-кассир",
+                "Wildberries",
+            ),
+            (
+                "https://www.avito.ru/irkutsk/rezume/prodavec_kassir_2234567890",
+                "Иван Петров",
+                "Кассир в пункте выдачи заказов",
+            ),
+            (
+                "https://irkutsk.superjob.ru/resume/prodavec-kassir-333333333.html",
+                "Сотрудник магазина",
+                "Администратор торгового зала, касса",
+            ),
+            (
+                "https://gorodrabot.ru/resume/12345678",
+                "Менеджер по работе с клиентами",
+                "Вайлдберриз, приёмка товара",
+            ),
+            (
+                "https://careerist.ru/resume/12345678",
+                "Работник склада",
+                "Кладовщик на складе маркетплейса",
+            ),
+            (
+                "https://profi.ru/irkutsk/profile/ivan-petrov-12345678/",
+                "Менеджер",
+                "WB выдача заказов",
+            ),
+        ]
+        bad = [
+            ("https://hh.ru/vacancy/12345678", "Оператор ПВЗ", "Ozon Wildberries"),
+            (
+                "https://irkutsk.hh.ru/vakansii/operator-pvz-1234567.html",
+                "ПВЗ вакансии",
+                "Wildberries Ozon",
+            ),
+            (
+                "https://hh.ru/resumes/operator-pvz",
+                "База резюме ПВЗ",
+                "Найдено резюме операторов Ozon",
+            ),
+        ]
+        organic = [
+            {"link": u, "title": t, "snippet": s} for u, t, s in good + bad
+        ]
+        # Pad with 0? No: exact 9 organic like production ("найдено 9, отобрано 0").
+        self.assertEqual(len(organic), 9)
+
+        out, trace, _calls = self._run_serper_with_organic(filters, organic)
+        kept_in_trace = sum(entry.get("kept", 0) for entry in trace.serper)
+        first = trace.serper[0]
+        self.assertEqual(first["http"], 200)
+        self.assertEqual(first["organic"], 9)
+        self.assertGreater(first["kept"], 0)
+        self.assertEqual(first["kept"], 6)
+        self.assertEqual(kept_in_trace, 6)
+        self.assertEqual(len(out), 6)
+
+        urls = {c["resume_url"] for c in out}
+        self.assertEqual(urls, {u for u, _t, _s in good})
+        first_hit = next(
+            c for c in out if c["resume_url"] == "https://hh.ru/resume/abcdef1234567890"
+        )
+        self.assertEqual(first_hit["title"], "Продавец-кассир")
+        self.assertEqual(first_hit["about"], "Wildberries")
+
+    def test_is_pvz_relevant_keyword_list_and_url_exclusions(self):
+        good_url = "https://hh.ru/resume/abcdef1234567890"
+        keywords = [
+            "пвз", "пункт", "выдачи", "wildberries", "вайлдберриз", "wb",
+            "ozon", "озон", "маркет", "продавец", "кассир", "администратор",
+            "оператор", "менеджер", "кладовщик",
+        ]
+        for kw in keywords:
+            with self.subTest(kw=kw):
+                self.assertTrue(
+                    search_api_parser._is_pvz_relevant(good_url, "Резюме", f"Опыт: {kw.upper()}")
+                )
+                self.assertTrue(
+                    search_api_parser._is_pvz_relevant(good_url, f"Ищу {kw}", "краткое описание")
+                )
+
+        # User role tokens ("оператор", "ozon") are NOT required in title/snippet.
+        self.assertTrue(
+            search_api_parser._is_pvz_relevant(
+                "https://www.avito.ru/irkutsk/rezume/tovaroved_2234567890",
+                "Кладовщик",
+                "Работа с товарами Wildberries",
+            )
+        )
+
+        banned_cases = [
+            ("https://hh.ru/vacancy/12345678", "ПВЗ", "продавец"),
+            ("https://hh.ru/vacancies/12345678", "ПВЗ", "продавец"),
+            ("https://hh.ru/vakansii/12345678", "ПВЗ", "продавец"),
+            ("https://avito.ru/irkutsk/vakansii/1234567", "ПВЗ", "продавец"),
+            ("https://hh.ru/resumes/", "ПВЗ", "продавец"),
+            ("https://hh.ru/resumes/operator", "ПВЗ", "продавец"),
+            ("https://hh.ru/resume", "ПВЗ", "продавец"),
+            ("https://hh.ru/search/resume?text=пвз", "ПВЗ", "продавец"),
+            ("https://www.avito.ru/irkutsk/rezume", "ПВЗ", "продавец"),
+            (
+                "https://www.avito.ru/irkutsk/rezume/pvz-ASgBAg12345678",
+                "ПВЗ",
+                "продавец",
+            ),
+            (
+                "https://www.avito.ru/irkutsk/rezume/pvz_2234567890?p=2",
+                "ПВЗ",
+                "продавец",
+            ),
+            ("https://not-a-board.ru/resume/12345678", "ПВЗ", "продавец"),
+            # Valid URL, but zero PVZ/retail keywords in title/snippet.
+            (good_url, "Сварщик", "Сварка металла на производстве"),
+            # Catalog title markers are still rejected.
+            (good_url, "База резюме — ПВЗ", "Wildberries"),
+        ]
+        for url, title, snippet in banned_cases:
+            with self.subTest(banned=url, title=title):
+                self.assertFalse(search_api_parser._is_pvz_relevant(url, title, snippet))
+
+    def test_non_pvz_serper_pre_filter_still_uses_strict_is_relevant(self):
+        filters = {"city": "Иркутск", "keywords": ["сварщик"]}
+        organic = [
+            {
+                "link": "https://irkutsk.superjob.ru/resume/svarchik-333333333.html",
+                "title": "Продавец-кассир",
+                "snippet": "Wildberries",
+            }
+        ]
+        out, trace, _ = self._run_serper_with_organic(filters, organic)
+        self.assertEqual(out, [])
+        self.assertEqual(trace.serper[0]["kept"], 0)
+
+    def test_serper_pvz_hits_survive_aggregator_and_reach_llm(self):
+        filters = {
+            "city": "Иркутск",
+            "keywords": ["Оператор ПВЗ ozon"],
+            "salary_max": 60000,
+        }
+        organic = [
+            {
+                "link": "https://hh.ru/resume/1111111111111111",
+                "title": "Продавец-кассир",
+                "snippet": "Wildberries",
+            },
+            {
+                "link": "https://www.avito.ru/irkutsk/rezume/prodavec_2234567890",
+                "title": "Администратор пункта выдачи",
+                "snippet": "Пункт выдачи Ozon, учёт товара и касса",
+            },
+            {
+                "link": "https://irkutsk.superjob.ru/resume/manager-333333333.html",
+                "title": "Менеджер по работе с клиентами",
+                "snippet": "WB, консультирование клиентов ПВЗ",
+            },
+        ]
+        serper_out, _trace, _ = self._run_serper_with_organic(filters, organic)
+        self.assertEqual(len(serper_out), 3)
+
+        async def fail_fetch(session, url):
+            return None
+
+        orig_fetch = aggregator._fetch_page_html
+        orig_session = common.new_session
+        aggregator._fetch_page_html = fail_fetch
+        common.new_session = self._fake_session_factory()
+        try:
+            resolved = asyncio.run(
+                aggregator.resolve_profiles(serper_out, dict(filters))
+            )
+        finally:
+            aggregator._fetch_page_html = orig_fetch
+            common.new_session = orig_session
+
+        self.assertEqual(len(resolved), 3)
+        # Even the 1-word brand snippet "Wildberries" is not treated as 2-word filler.
+        for c in resolved:
+            self.assertTrue(llm_service._is_pvz_eligible(c, filters))
+        self.assertIn("Wildberries", {c.get("about") for c in resolved})
+
+        seen_llm_ids = []
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            cands = payload["candidates"]
+            seen_llm_ids.extend(c["id"] for c in cands)
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "id": c["id"],
+                            "score": 8,
+                            "experience": "Опыт в ПВЗ / ритейле",
+                            "pros": ["Релевантный опыт"],
+                            "risks": [],
+                            "question": "Когда готовы выйти?",
+                        }
+                        for c in cands
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        orig_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            scored = asyncio.run(llm_service.score_resumes(filters, resolved))
+        finally:
+            llm_service._chat_json = orig_chat
+
+        self.assertEqual(len(seen_llm_ids), 3)
+        self.assertEqual(len(scored), 3)
+
+    def test_hh_regional_pvz_fallback_returns_resumes_with_any_logic(self):
+        filters = {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}
+        api_calls = []
+        phrase_ids = {
+            "оператор ПВЗ": "1010101010101010",
+            "пункт выдачи": "2020202020202020",
+            "Wildberries": "3030303030303030",
+            "Ozon": "4040404040404040",
+        }
+
+        async def fake_fetch_json(session, url, params=None, headers=None, **kw):
+            params = dict(params or {})
+            api_calls.append(params)
+            # Simulate regional Irkutsk HH behaviour: strict AND on multi-word
+            # phrases returns 0 resumes; OR logic / short phrases find people.
+            phrase = params.get("text")
+            if params.get("text.logic") == "all" and phrase in ("оператор ПВЗ", "пункт выдачи"):
+                return {"items": []}
+            rid = phrase_ids.get(phrase)
+            if not rid:
+                return {"items": []}
+            return {
+                "items": [
+                    {
+                        "id": rid,
+                        "first_name": "Иван",
+                        "last_name": f"Петров{rid[:2]}",
+                        "title": "Продавец-кассир ПВЗ",
+                        "area": {"name": "Иркутск"},
+                        "salary": {"amount": 48000},
+                        "skills": [{"name": "Wildberries"}],
+                        "alternate_url": f"https://hh.ru/resume/{rid}",
+                    }
+                ]
+            }
+
+        async def fake_fetch_html(session, url, params=None, headers=None, **kw):
+            return "<html><body></body></html>"
+
+        class _Session:
+            async def close(self):
+                pass
+
+        orig_json = common.fetch_json
+        orig_html = common.fetch_html
+        orig_session = common.new_session
+        orig_resolve = hh_parser._resolve_area
+
+        async def fake_resolve(session, city):
+            return 64
+
+        common.fetch_json = fake_fetch_json
+        common.fetch_html = fake_fetch_html
+        common.new_session = lambda: _Session()
+        hh_parser._resolve_area = fake_resolve
+        try:
+            out = asyncio.run(hh_parser.search_resumes(filters, limit=25))
+        finally:
+            common.fetch_json = orig_json
+            common.fetch_html = orig_html
+            common.new_session = orig_session
+            hh_parser._resolve_area = orig_resolve
+
+        self.assertGreater(len(out), 0)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(len({c["resume_url"] for c in out}), 4)
+        self.assertEqual({p["text"] for p in api_calls}, set(phrase_ids))
+        for params in api_calls:
+            self.assertEqual(params["text.logic"], "any")
+            self.assertEqual(params["area"], 64)
+            self.assertEqual(params["order_by"], "publication_time")
 
 
 if __name__ == "__main__":

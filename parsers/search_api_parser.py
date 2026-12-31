@@ -17,7 +17,7 @@ and ``-inurl:`` operators. Employer vacancies (``/vakansii/``) and paginated
 listing pages are instead filtered out strictly in Python. Requests are kept in
 the minimal, standard Serper API format (``X-API-KEY`` header plus a JSON body
 with ``q``/``gl``/``hl``/``num``). Comma-separated ``SERPER_API_KEY(S)`` values
-are rotated automatically on 401/402/403/429 errors. Each query asks for up to
+are rotated automatically on 400/401/402/403/429 errors. Each query asks for up to
 ``num=25`` results. URL-level relevance is also strictly enforced in Python by
 ``_is_relevant`` BEFORE enrichment and scoring: ``/vakansii/`` pages, bare
 ``/resumes`` directories, bare ``/rezume`` category roots and paginated Avito
@@ -166,21 +166,19 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
 
     All queries are plain natural-language keywords for free Serper accounts
     (no ``OR`` / parentheses / quotes / ``site:`` / ``-inurl:`` — Serper free tier
-    answers HTTP 400 on boolean operators). PVZ roles use 4 dedicated plain-text
-    platform templates from ``common.PVZ_SERPER_ROLE_PARTS``. Avito results are
-    filtered strictly in Python by ``_is_relevant`` so vacancies
-    (``/vakansii/``), directory pages and paginated listings are dropped.
-    Each entry is ``(query, num)``.
+    answers HTTP 400 on boolean operators). PVZ filters use 4 clean resume-first
+    queries without brand spam that pulls ``/vacancy/`` pages. Non-PVZ queries
+    are unchanged. Results are filtered in Python (``_is_pvz_relevant`` for PVZ,
+    ``_is_relevant`` otherwise). Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
-    if is_pvz_role(role) or common.is_pvz_filters(filters):
-        r0, r1, r2, r3 = common.PVZ_SERPER_ROLE_PARTS
+    if common.is_pvz_filters(filters):
         raw = [
-            f"{r0} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",
-            f"{r1} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0430\u0432\u0438\u0442\u043e",
-            f"{r2} {city} \u0440\u0435\u0437\u044e\u043c\u0435 superjob \u0440\u0430\u0431\u043e\u0442\u0430 \u0437\u0430\u0440\u043f\u043b\u0430\u0442\u0430",
-            f"{r3} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0433\u043e\u0440\u043e\u0434\u0440\u0430\u0431\u043e\u0442 \u043a\u0430\u0440\u044c\u0435\u0440\u0438\u0441\u0442 \u043f\u0440\u043e\u0444\u0438",
+            f"резюме оператор ПВЗ {city} hh",
+            f"резюме пункт выдачи {city} авито",
+            f"резюме Wildberries Ozon {city} superjob",
+            f"резюме продавец администратор {city} городработ",
         ]
         return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
     raw = [
@@ -283,6 +281,85 @@ def _is_relevant(
     # No text evidence: reject obvious vacancy/listing paths.
     return not any(marker in path for marker in _EMPLOYER_PATH_MARKERS)
 
+
+# Boards accepted by the relaxed PVZ search-index pre-filter (subdomains too).
+_PVZ_BOARDS = (
+    "hh.ru",
+    "avito.ru",
+    "superjob.ru",
+    "gorodrabot.ru",
+    "careerist.ru",
+    "profi.ru",
+)
+
+# Any PVZ / retail keyword in title OR snippet suffices for PVZ — exact tokens
+# from the user's role (like "ozon" or "оператор") are NOT required.
+_PVZ_RETAIL_RE = re.compile(
+    r"(?:пвз|пункт|выдачи|wildberries|вайлдберриз|"
+    r"(?<![a-zа-яё0-9])wb(?![a-zа-яё0-9])|"
+    r"ozon|озон|маркет|продавец|кассир|администратор|оператор|менеджер|кладовщик)",
+    re.IGNORECASE,
+)
+
+
+def _is_pvz_relevant(
+    url: str,
+    title: Optional[str] = None,
+    snippet: Optional[str] = None,
+) -> bool:
+    """Relaxed PVZ pre-filter for Serper / DuckDuckGo organic results.
+
+    Accepts ANY valid individual resume URL on hh.ru, avito.ru, superjob.ru,
+    gorodrabot.ru, careerist.ru or profi.ru when the title OR snippet contains
+    at least one PVZ/retail keyword. This fixes ``HTTP 200, найдено 9, отобрано 0``
+    where strict resume-word / URL-slug heuristics discarded real candidates.
+
+    Still excludes employer vacancies (``/vacancy/``, ``/vacancies/``,
+    ``/vakansii/``), ``/resumes/`` and other catalog/listing/search pages,
+    catalog titles, and Avito category/pagination URLs.
+    """
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    full = (url or "").lower()
+
+    if not any(_host_matches(host, root) for root in _PVZ_BOARDS):
+        return False
+    if (
+        not path
+        or "/example/" in path
+        or re.search(r"/vacanc(?:y|ies)(?:/|$)", path)
+        or re.search(r"/vakansii(?:/|$)", path)
+        or re.search(r"/resumes(?:/|$)", path)
+        or _BARE_RESUME_TAIL_RE.search(path)
+        or "/resume/category-" in path
+        or "/rezume/resumes" in path
+        or re.search(r"/(?:search|catalog|directory|podborka)(?:/|$)", path)
+        or _is_category_text(title, snippet)
+    ):
+        return False
+
+    if _host_matches(host, "avito.ru"):
+        if (
+            not re.search(r"/rezume/[^/]+", path)
+            or re.search(r"/rezume/?$", path)
+            or _AVITO_CATEGORY_TOKEN in full
+            or "?p=" in full
+            or "&p=" in full
+        ):
+            return False
+    elif _host_matches(host, "profi.ru"):
+        # Profi hosts candidate/specialist profiles on board-specific paths.
+        if len(path.strip("/")) < 3:
+            return False
+    elif not re.search(r"/resume/[^/?#]+", path):
+        # hh.ru, superjob.ru, gorodrabot.ru, careerist.ru individual resumes.
+        return False
+
+    combined = f"{title or ''} {snippet or ''}"
+    return bool(_PVZ_RETAIL_RE.search(combined))
+
+
 async def search_resumes(
     filters: dict[str, Any], limit: int = 25
 ) -> list[dict[str, Any]]:
@@ -379,11 +456,11 @@ async def _serper_query(
 async def _serper_search(
     filters: dict[str, Any], limit: int
 ) -> list[dict[str, Any]]:
-    """Query the Serper.dev Google index with all three queries concurrently.
+    """Query the Serper.dev Google index with all platform queries concurrently.
 
-    Running the three plain queries through ``asyncio.gather`` keeps the whole
-    source at roughly one request's latency (~1.5s) instead of the sequential
-    sum that previously tripped the per-source timeout.
+    Running the plain queries through ``asyncio.gather`` keeps the whole source
+    at roughly one request's latency (~1.5s) instead of the sequential sum that
+    previously tripped the per-source timeout.
     """
     queries = build_queries(filters)
 
@@ -399,6 +476,7 @@ async def _serper_search(
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
     trace = diagnostics.get_trace()
+    pvz_mode = common.is_pvz_filters(filters)
     for (query, _num), payload in zip(queries, payloads):
         if isinstance(payload, BaseException):
             # e.g. HTTP 400 from a malformed query — logged, never fatal, but the
@@ -416,7 +494,12 @@ async def _serper_search(
             url = item.get("link")
             title = item.get("title")
             snippet = item.get("snippet")
-            if not url or url in seen or not _is_relevant(url, title, snippet):
+            relevant = (
+                _is_pvz_relevant(url, title, snippet)
+                if pvz_mode
+                else _is_relevant(url, title, snippet)
+            )
+            if not url or url in seen or not relevant:
                 continue
             seen.add(url)
             results.append(
@@ -493,6 +576,7 @@ def _collect_ddg(
     limit: int,
 ) -> None:
     soup = BeautifulSoup(html, "lxml")
+    pvz_mode = common.is_pvz_filters(filters)
     for node in soup.select(".result, .web-result"):
         anchor = node.select_one("a.result__a")
         if anchor is None:
@@ -505,7 +589,12 @@ def _collect_ddg(
         snippet_node = node.select_one(".result__snippet")
         snippet = common.clean_text(snippet_node.get_text(" ")) if snippet_node else None
         title = common.clean_text(anchor.get_text(" "))
-        if not _is_relevant(url, title, snippet):
+        relevant = (
+            _is_pvz_relevant(url, title, snippet)
+            if pvz_mode
+            else _is_relevant(url, title, snippet)
+        )
+        if not relevant:
             continue
         seen.add(url)
 
