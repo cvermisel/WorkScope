@@ -164,18 +164,25 @@ def is_pvz_role(role: Any) -> bool:
 def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     """Build Serper queries targeting live resumes.
 
-    Non-PVZ queries use plain natural-language keywords for free Serper accounts
-    (``site:`` / ``-inurl:`` operators are rejected with HTTP 400). For PVZ roles
-    ONLY, the role part expands to the PVZ synonym OR-group so matching resumes
-    surface even when titled "Продавец-кассир" or "Администратор" with PVZ duties
-    in the snippet/body. Avito results are filtered strictly in Python by
-    ``_is_relevant`` so vacancies (``/vakansii/``), directory pages and paginated
-    listings are dropped. Each entry is ``(query, num)``.
+    All queries are plain natural-language keywords for free Serper accounts
+    (no ``OR`` / parentheses / quotes / ``site:`` / ``-inurl:`` — Serper free tier
+    answers HTTP 400 on boolean operators). PVZ roles use 4 dedicated plain-text
+    platform templates from ``common.PVZ_SERPER_ROLE_PARTS``. Avito results are
+    filtered strictly in Python by ``_is_relevant`` so vacancies
+    (``/vakansii/``), directory pages and paginated listings are dropped.
+    Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
-    if is_pvz_role(role):
-        role = common.pvz_query_role(role)
     city = str(filters.get("city") or "").strip()
+    if is_pvz_role(role) or common.is_pvz_filters(filters):
+        r0, r1, r2, r3 = common.PVZ_SERPER_ROLE_PARTS
+        raw = [
+            f"{r0} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",
+            f"{r1} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0430\u0432\u0438\u0442\u043e",
+            f"{r2} {city} \u0440\u0435\u0437\u044e\u043c\u0435 superjob \u0440\u0430\u0431\u043e\u0442\u0430 \u0437\u0430\u0440\u043f\u043b\u0430\u0442\u0430",
+            f"{r3} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0433\u043e\u0440\u043e\u0434\u0440\u0430\u0431\u043e\u0442 \u043a\u0430\u0440\u044c\u0435\u0440\u0438\u0441\u0442 \u043f\u0440\u043e\u0444\u0438",
+        ]
+        return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
     raw = [
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 hh",
         f"{role} {city} \u0440\u0435\u0437\u044e\u043c\u0435 \u0430\u0432\u0438\u0442\u043e",
@@ -314,7 +321,7 @@ async def _serper_query(
 ) -> dict[str, Any]:
     """POST a single query to Serper and return its JSON payload.
 
-    Supports comma-separated SERPER_API_KEY(S) rotation on 401/402/403/429/quota
+    Supports comma-separated SERPER_API_KEY(S) rotation on 400/401/402/403/429
     errors, advancing a shared key pointer so subsequent queries skip exhausted
     keys. The request uses the minimal, standard Serper format: an ``X-API-KEY``
     header plus a JSON body containing only ``q``/``gl``/``hl``/``num``.
@@ -358,8 +365,9 @@ async def _serper_query(
                 )
 
             last_error = RuntimeError(f"Serper HTTP {resp.status}")
-            # Rotate on rate-limit/quota/auth/payment errors; otherwise fail fast.
-            if resp.status in (401, 402, 403, 429):
+            # Rotate on 400 (free-tier key/query rejection) and rate-limit/quota/
+            # auth/payment errors; otherwise fail fast.
+            if resp.status in (400, 401, 402, 403, 429):
                 _SERPER_KEY_INDEX = (idx + 1) % len(keys)
                 continue
             raise last_error

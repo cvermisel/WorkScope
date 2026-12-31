@@ -169,10 +169,9 @@ _JSON_FORMAT_INSTRUCTION = (
 # ~2,500 tokens — roughly 3x below Groq's 8,000 token-per-minute free-tier cap.
 MAX_SCORED_RESUMES = 15
 
-# Per-candidate resume text cap. Guards against index snippets and cached full
-# text that are longer than the enrichment cap, keeping the prompt compact. The
-# extracted "Опыт работы" block sits at the very top, so it survives this cap.
-MAX_RESUME_TEXT_CHARS = 350
+# Per-candidate resume text cap (1400 chars). Guards against long page dumps and
+# keeps title/city/salary/status/age/experience/activity/skills in the summary.
+MAX_RESUME_TEXT_CHARS = 1400
 
 # Candidates who state they are not job-hunting are never scored or shown.
 _INACTIVE_MARKER = "не ищет работу"
@@ -245,7 +244,16 @@ _PVZ_SCORE_SYSTEM_ADDENDUM = (
     "All strict rules still apply unchanged: score 1 for 'не ищет работу', "
     "non-local residence (relocation willingness does not count), catalog/listing "
     "URLs or titles, and overqualified executives/managers (директор, управляющий, "
-    "руководитель) who do not fit line staff."
+    "руководитель) who do not fit line staff. "
+    "STRICT PVZ GATES: score 1 for candidates under 18 years old (financial "
+    "liability requires 18+); score 1 for candidates living outside the target "
+    "city and its commuter suburbs even when they write 'готов к переезду' or "
+    "'переезд возможен'; score 1 when expected salary exceeds the employer budget "
+    "by more than 15% (unspecified salary is acceptable); score 1 for employer "
+    "vacancies ('требуется', 'мы предлагаем', 'условия работы'), resume catalogs, "
+    "inactive profiles, resumes last updated before 2024, empty 2-word filler "
+    "resumes, and overqualified executives ('региональный директор', "
+    "'руководитель сети', 'директор склада'). Never return duplicate people."
 )
 
 
@@ -353,6 +361,8 @@ def _is_geographically_valid(
     target_city = filters.get("city")
     if not target_city:
         return True
+    if common.is_pvz_filters(filters):
+        return common.is_pvz_geographically_valid(resume, target_city)
 
     text = _normalise_ws(
         " ".join(
@@ -633,7 +643,7 @@ def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         about = resume.get("about")
         if isinstance(about, str):
             # Normalise non-breaking spaces before capping so the prompt text is
-            # clean and the 350-char budget is spent on real words only.
+            # clean and the 1400-char budget is spent on real words only.
             about = _normalise_ws(about)[:MAX_RESUME_TEXT_CHARS]
         compact.append(
             {
@@ -698,6 +708,28 @@ def _board_batch_card(resume: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_pvz_eligible(resume: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Deterministic pre-LLM PVZ gate: anti-garbage, budget, level, age, freshness.
+
+    Scoped to PVZ searches only; non-PVZ scoring never calls this helper.
+    """
+    if common.has_pvz_garbage_markers(resume):
+        return False
+    if _is_inactive(resume):
+        return False
+    if common.candidate_is_under_18(resume):
+        return False
+    if not common.pvz_salary_within_budget(resume, filters):
+        return False
+    if common.is_pvz_stale(resume):
+        return False
+    if is_overqualified(resume):
+        return False
+    if common.is_pvz_filler(resume):
+        return False
+    return True
+
+
 async def score_resumes(
     filters: dict[str, Any],
     raw_resumes: list[dict[str, Any]],
@@ -736,6 +768,29 @@ async def score_resumes(
         and not _is_banned_resume_url(r)
         and not _is_catalog_resume(r)
     ]
+    if common.is_pvz_filters(filters):
+        prepared: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for r in raw_resumes:
+            if not _is_pvz_eligible(r, filters):
+                continue
+            salary = (
+                r.get("salary")
+                if r.get("salary") is not None
+                else common.candidate_salary(r)
+            )
+            age = (
+                r.get("age")
+                if r.get("age") is not None
+                else common.candidate_age(r)
+            )
+            rid = str(r.get("id") or common.make_id(str(r.get("resume_url") or "")))
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            prepared.append({**r, "id": rid, "salary": salary, "age": age})
+        # Cross-board person deduplication by normalized (name + city + age/salary).
+        raw_resumes = common.dedup_candidates(prepared)
     if not raw_resumes:
         return []
 

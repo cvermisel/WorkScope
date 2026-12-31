@@ -10,9 +10,12 @@ import hashlib
 import json
 import logging
 import re
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import aiohttp
+
+from parsers import cities
 
 logger = logging.getLogger(__name__)
 
@@ -198,8 +201,8 @@ def search_phrases(filters: dict[str, Any], limit: int = 3) -> list[str]:
     """Return 1..limit deduplicated search phrases for a set of filters.
 
     Prefers LLM-generated synonyms (`keywords_list`), then falls back to the
-    raw keywords, then to must-have requirements. Only for PVZ roles the phrase
-    list is expanded with the PVZ/marketplace synonym group.
+    raw keywords, then to must-have requirements. Only for PVZ roles returns
+    clean space-separated plain phrases (no OR/parentheses/quotes).
     """
     if is_pvz_filters(filters):
         return pvz_search_phrases(filters, limit=limit)
@@ -249,11 +252,25 @@ PVZ_SYNONYMS: tuple[str, ...] = (
     "менеджер по работе с клиентами",
 )
 
-# Boolean OR group used in Serper/Google queries and HH boolean text search.
-PVZ_OR_GROUP = (
-    '("ПВЗ" OR "пункт выдачи" OR "Wildberries" OR "Ozon" '
-    'OR "оператор выдачи" OR "менеджер по работе с клиентами")'
+# Clean plain-text phrases (no OR / parentheses / quotes — Serper free tier
+# rejects boolean syntax with HTTP 400). HH direct search uses the first two.
+PVZ_PLAIN_PHRASES: tuple[str, ...] = (
+    "оператор ПВЗ",
+    "пункт выдачи",
+    "администратор ПВЗ",
 )
+
+# Per-platform Serper role parts: all 4 platform groups stay active with plain
+# space-separated keywords only.
+PVZ_SERPER_ROLE_PARTS: tuple[str, str, str, str] = (
+    "оператор ПВЗ Wildberries Ozon",
+    "пункт выдачи продавец Wildberries Ozon",
+    "менеджер пункта выдачи",
+    "администратор ПВЗ",
+)
+
+# Maximum per-candidate profile/summary text length sent to the LLM.
+MAX_RESUME_TEXT_CHARS = 1400
 
 # Job titles that commonly hide real PVZ experience (relaxed matching examples).
 PVZ_RELAXED_TITLES: tuple[str, ...] = (
@@ -329,29 +346,362 @@ def is_pvz_profile_match(title: Any, body: Any) -> bool:
 
 
 def pvz_query_role(role: Any = "") -> str:
-    """Return the PVZ boolean OR-group (plus the user's exact role if distinct)."""
-    clean_role = re.sub(r"\s+", " ", str(role or "").replace('"', "")).strip()
-    inner = " OR ".join(f'"{s}"' for s in PVZ_SYNONYMS)
-    synonyms_lower = {s.lower() for s in PVZ_SYNONYMS}
-    if clean_role and clean_role.lower() not in synonyms_lower:
-        return f'("{clean_role}" OR {inner})'
-    return f"({inner})"
+    """Return a clean plain PVZ phrase (never boolean OR, quotes or parentheses)."""
+    text = re.sub(r'[()"“”]', " ", str(role or ""))
+    text = re.sub(r"\bOR\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or PVZ_PLAIN_PHRASES[0]
 
 
 def pvz_search_phrases(filters: dict[str, Any], limit: int = 3) -> list[str]:
-    """Phrases for direct HH search on PVZ roles: full PVZ OR-group + raw role."""
-    keywords = " ".join(str(k) for k in (filters.get("keywords") or [])).strip()
-    if not keywords:
-        keywords = " ".join(
-            str(k) for k in (filters.get("keywords_list") or [])
-        ).strip()
-    phrases: list[str] = [pvz_query_role(keywords)]
-    synonyms_lower = {s.lower() for s in PVZ_SYNONYMS}
-    if keywords and keywords.lower() not in synonyms_lower:
-        phrases.append(keywords)
+    """Clean plain phrases for direct HH search on PVZ roles.
 
-    unique: list[str] = []
-    for phrase in phrases:
-        if phrase and phrase not in unique:
-            unique.append(phrase)
-    return unique[: max(1, int(limit or 1))]
+    For HH's default ``limit=2`` returns exactly ``['оператор ПВЗ', 'пункт выдачи']``.
+    Non-PVZ roles never call this function.
+    """
+    return list(PVZ_PLAIN_PHRASES[: max(1, int(limit or 1))])
+
+
+# --- Shared PVZ filtering & cross-site deduplication helpers --------------------
+
+_PVZ_RELOC_RE = re.compile(
+    r"(готов[а]?\s+к\s+переезду|переезд\w*|переехать|переезж\w*|релокац\w*|relocat\w*)",
+    re.IGNORECASE,
+)
+_PVZ_RELOC_ORIGIN_RE = re.compile(
+    r"(?:переезд\w*|переехать|переезж\w*)[\s\w]{0,15}?\bиз\s+([а-яё\-]+)",
+    re.IGNORECASE,
+)
+_PVZ_ACTIVITY_YEAR_RE = re.compile(
+    r"(?:обновлен\w*|был[аи]?|размещен\w*|опубликован\w*|активн\w*|"
+    r"дата\s+(?:публикации|обновления)).{0,45}?(20\d{2})",
+    re.IGNORECASE,
+)
+_AGE_TOKEN_RE = re.compile(r"\b(\d{1,2})\s*(?:год|года|лет)\b", re.IGNORECASE)
+_BIRTH_YEAR_RE = re.compile(
+    r"\b(19\d{2}|20\d{2})\s*(?:г\.?\s*р\.?|года\s+рождения|год\s+рождения)",
+    re.IGNORECASE,
+)
+_SALARY_AMOUNT_RE = re.compile(
+    r"(\d[\d\s\xa0]{2,})\s*(?:₽|руб\.?|р\.)", re.IGNORECASE
+)
+_PVZ_VACANCY_TEXT_MARKERS = ("требуется", "мы предлагаем", "условия работы")
+_PVZ_CATALOG_TEXT_MARKERS = (
+    "база резюме",
+    "найдено резюме",
+    "резюме в ",
+    "резюме на должность",
+    "свежие резюме",
+    "поиск резюме",
+    "каталог резюме",
+    "объявлений о резюме",
+    "подборка актуальных резюме",
+)
+_PVZ_VACANCY_URL_RE = re.compile(
+    r"/vacanc(?:y|ies)(?:/|$)|/vakansii(?:/|$)|/resumes(?:/|[?#]|$)",
+    re.IGNORECASE,
+)
+_DEDUP_PLACEHOLDER_NAMES = {"", "кандидат", "без имени", "резюме", "без названия"}
+_DEDUP_BAD_NAME_PREFIXES = (
+    "оператор", "продавец", "кассир", "администратор", "менеджер", "пвз",
+    "пункт", "выдач", "резюме", "wildberries", "ozon", "озон", "директор",
+    "руководит", "специалист", "сотрудник", "требуется", "вакансия", "работа",
+    "опыт", "ищу", "готов",
+)
+_LEADING_NAME_RE = re.compile(
+    r"^\s*([А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ][а-яё]{2,})(?:\s+[А-ЯЁ][а-яё]\.?)?\s*(?:,|—|–|-|\|)"
+)
+
+
+def _norm_lower(value: Any) -> str:
+    return (
+        str(value or "")
+        .replace("\xa0", " ")
+        .replace("&nbsp;", " ")
+        .replace("ё", "е")
+        .lower()
+    )
+
+
+def is_pvz_geographically_valid(
+    item: dict[str, Any], target_city: Optional[str]
+) -> bool:
+    """Strict PVZ residence check: target city or its commuter suburbs only.
+
+    Accepts candidates living in ``target_city`` or a known commuter suburb from
+    ``cities.REGIONAL_SUBURBS`` (Ангарск/Шелехов/Усолье-Сибирское for Иркутск,
+    Химки/Мытищи/Балашиха/Люберцы for Москва, Бердск for Новосибирск, Верхняя
+    Пышма for Екатеринбург). Always rejects distant cities even when the resume
+    says "готов к переезду" / "переезд возможен".
+    """
+    if not target_city:
+        return True
+    text = clean_text(
+        " ".join(str(item.get(f) or "") for f in ("title", "about", "location", "city_text"))
+    ) or ""
+    lowered = _norm_lower(text)
+    candidate_city_raw = str(item.get("city") or "").strip()
+    candidate_city = (
+        cities.extract_city(candidate_city_raw) or cities._canonical(candidate_city_raw)
+        if candidate_city_raw
+        else None
+    )
+    target_canon = cities._canonical(str(target_city))
+
+    # 1. Explicit residence in the profile/snippet text is the strongest proof.
+    residence_city = cities.extract_residence_city(text)
+    if residence_city:
+        return cities.is_same_region_or_suburb(target_city, residence_city)
+
+    # 2. Structured candidate city differing from target (e.g. HH area.name).
+    if candidate_city and candidate_city != target_canon:
+        if not cities.is_same_region_or_suburb(target_city, candidate_city):
+            return False
+
+    # 3. City mentions in text, ignoring relocation destinations.
+    mentioned = cities.extract_all_cities(text, exclude_relocation_targets=True)
+    local_mentions = [
+        c for c in mentioned if cities.is_same_region_or_suburb(target_city, c)
+    ]
+    distant_mentions = [
+        c for c in mentioned if not cities.is_same_region_or_suburb(target_city, c)
+    ]
+    relocation = bool(_PVZ_RELOC_RE.search(lowered))
+
+    if distant_mentions and not local_mentions:
+        return False
+    # Distant city + relocation willingness, even if a local city was mentioned
+    # incidentally (e.g. previous job location).
+    if distant_mentions and relocation:
+        return False
+
+    origin = _PVZ_RELOC_ORIGIN_RE.search(lowered)
+    if origin:
+        origin_cities = cities.extract_all_cities(origin.group(1))
+        if origin_cities and not cities.is_same_region_or_suburb(
+            target_city, origin_cities[0]
+        ):
+            return False
+
+    # Pure relocation claim with no local residence evidence anywhere.
+    if relocation and not local_mentions and not candidate_city:
+        return False
+    return True
+
+
+def candidate_salary(item: dict[str, Any]) -> Optional[int]:
+    """Extract expected salary (RUB) from the salary field or title/about text."""
+    raw = item.get("salary")
+    if isinstance(raw, dict):
+        raw = raw.get("amount")
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw)
+    if raw is not None and not isinstance(raw, (dict, list)):
+        val = to_int(raw)
+        if val and val >= 1000:
+            return val
+    text = f"{item.get('title') or ''} {item.get('about') or ''}"
+    match = _SALARY_AMOUNT_RE.search(text)
+    if match:
+        val = to_int(match.group(1))
+        if val and val >= 1000:
+            return val
+    return None
+
+
+def candidate_age(item: dict[str, Any]) -> Optional[int]:
+    """Extract candidate age without confusing 'опыт N лет' with age."""
+    raw = item.get("age")
+    if isinstance(raw, (int, float)) and 0 < int(raw) < 100:
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        if 0 < val < 100:
+            return val
+    text = f"{item.get('title') or ''} {item.get('about') or ''}".replace("\xa0", " ")
+    lowered = text.lower()
+    for match in _AGE_TOKEN_RE.finditer(text):
+        ctx = lowered[max(0, match.start() - 40):match.start()]
+        tail = lowered[match.end():match.end() + 18]
+        if "возраст" not in ctx:
+            if any(
+                marker in ctx
+                for marker in ("опыт", "стаж", "работал", "проработал", "трудовой", "работы")
+            ):
+                continue
+            if "опыт" in tail or "стаж" in tail:
+                continue
+        val = int(match.group(1))
+        if 14 <= val <= 85:
+            return val
+    return None
+
+
+def candidate_is_under_18(item: dict[str, Any]) -> bool:
+    """True when the candidate is known to be younger than 18 (PVZ requires 18+)."""
+    raw = item.get("age")
+    if isinstance(raw, (int, float)) and 0 < int(raw) < 18:
+        return True
+    if isinstance(raw, str) and raw.strip().isdigit() and 0 < int(raw.strip()) < 18:
+        return True
+    age = candidate_age(item)
+    if age is not None and 14 <= age < 18:
+        return True
+    text = f"{item.get('title') or ''} {item.get('about') or ''}"
+    for match in _BIRTH_YEAR_RE.finditer(text):
+        age_from_birth = datetime.now(timezone.utc).year - int(match.group(1))
+        if 0 <= age_from_birth < 18:
+            return True
+    return False
+
+
+def pvz_salary_within_budget(
+    item: dict[str, Any], filters: dict[str, Any], max_ratio: float = 1.15
+) -> bool:
+    """Allow unspecified salary or up to budget * 1.15; reject inflated demands.
+
+    Reads the employer budget from ``salary_max`` (bot form) or ``budget``.
+    """
+    raw_budget = filters.get("salary_max")
+    if raw_budget is None:
+        raw_budget = filters.get("budget")
+    budget = (
+        int(raw_budget)
+        if isinstance(raw_budget, (int, float)) and raw_budget > 0
+        else to_int(raw_budget)
+    )
+    if not budget or budget <= 0:
+        return True
+    salary = candidate_salary(item)
+    if salary is None:
+        return True
+    # max_ratio defaults to 1.15 == 23/20 (exact integer math, no float rounding).
+    num, den = 23, 20
+    if max_ratio != 1.15:
+        return salary <= budget * max_ratio + 1e-9
+    return salary * den <= budget * num
+
+
+def pvz_latest_activity_year(item: dict[str, Any]) -> Optional[int]:
+    """Latest explicit resume activity/update year (ignores work-history years)."""
+    years: list[int] = []
+    raw_year = item.get("last_active_year")
+    if isinstance(raw_year, int) and 1990 < raw_year < 2100:
+        years.append(raw_year)
+    elif isinstance(raw_year, str) and raw_year.strip().isdigit():
+        val = int(raw_year.strip())
+        if 1990 < val < 2100:
+            years.append(val)
+    text = clean_text(f"{item.get('title') or ''} {item.get('about') or ''}") or ""
+    for match in _PVZ_ACTIVITY_YEAR_RE.finditer(text):
+        years.append(int(match.group(1)))
+    return max(years) if years else None
+
+
+def is_pvz_stale(item: dict[str, Any]) -> bool:
+    """True when known last activity is outside the 2024-2026 window (<2024 stale)."""
+    year = pvz_latest_activity_year(item)
+    if year is None:
+        return False
+    max_year = max(2026, datetime.now(timezone.utc).year)
+    return year < 2024 or year > max_year
+
+
+def has_pvz_garbage_markers(item: dict[str, Any]) -> bool:
+    """True for employer vacancies or catalog/listing pages (text or URL)."""
+    url = str(item.get("resume_url") or "")
+    if _PVZ_VACANCY_URL_RE.search(url):
+        return True
+    text = _norm_lower(
+        " ".join(str(item.get(f) or "") for f in ("title", "name", "about"))
+    )
+    if any(m in text for m in _PVZ_VACANCY_TEXT_MARKERS):
+        return True
+    if any(m in text for m in _PVZ_CATALOG_TEXT_MARKERS):
+        return True
+    return False
+
+
+def is_pvz_filler(item: dict[str, Any]) -> bool:
+    """True for empty / 2-word filler profiles with no real detail or PVZ facts."""
+    if candidate_salary(item) is not None:
+        return False
+    exp = item.get("experience_years")
+    if isinstance(exp, (int, float)) and exp > 0:
+        return False
+    if item.get("skills"):
+        return False
+    about = clean_text(item.get("about")) or ""
+    title = clean_text(item.get("title")) or ""
+    words = about.split()
+    if not words:
+        return True
+    if len(words) <= 2:
+        return True
+    if title and len(words) <= 3 and _norm_lower(about) == _norm_lower(title):
+        return True
+    return False
+
+
+def _clean_name_key(raw_name: Any) -> Optional[str]:
+    norm = re.sub(r"[^\w\s-]", " ", _norm_lower(raw_name))
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if norm in _DEDUP_PLACEHOLDER_NAMES:
+        return None
+    tokens = re.split(r"[\s-]+", norm)
+    if not tokens or len(tokens[0]) < 2:
+        return None
+    if any(tok.startswith(p) for tok in tokens for p in _DEDUP_BAD_NAME_PREFIXES):
+        return None
+    key_tokens = norm.split()[:2]
+    if len(key_tokens) == 1 and len(key_tokens[0]) < 4:
+        return None
+    return " ".join(key_tokens)
+
+
+def candidate_dedup_keys(item: dict[str, Any]) -> set[tuple]:
+    """Normalized (name + city + age/salary) identity keys for cross-site dedup.
+
+    Returns an empty set when no plausible person name is present, so anonymous
+    cards never collapse into each other.
+    """
+    name_key = _clean_name_key(item.get("name"))
+    if not name_key:
+        for field in ("title", "about"):
+            text = clean_text(item.get(field)) or ""
+            match = _LEADING_NAME_RE.match(text)
+            if match:
+                name_key = _clean_name_key(match.group(1))
+                if name_key:
+                    break
+    if not name_key:
+        return set()
+
+    city_raw = str(item.get("city") or "").strip()
+    city_key = (
+        cities.extract_city(city_raw) or cities._canonical(city_raw)
+        if city_raw
+        else ""
+    )
+    age = candidate_age(item)
+    salary = candidate_salary(item)
+
+    keys: set[tuple] = {(name_key, city_key, age, salary)}
+    if age is not None:
+        keys.add((name_key, city_key, "age", age))
+    if salary is not None:
+        keys.add((name_key, city_key, "sal", salary))
+    return keys
+
+
+def dedup_candidates(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop cross-site duplicate people by normalized (name+city+age/salary)."""
+    seen_keys: set[tuple] = set()
+    result: list[dict[str, Any]] = []
+    for item in items:
+        keys = candidate_dedup_keys(item)
+        if keys and (keys & seen_keys):
+            continue
+        seen_keys |= keys
+        result.append(item)
+    return result

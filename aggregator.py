@@ -45,14 +45,10 @@ MAX_RAW_PROFILES = MAX_RAW_RESUMES
 # snippet from the search index. All fetches run at once with a fast per-page cap,
 # so enrichment finishes in ~3s total regardless of how many profiles were found.
 ENRICH_TIMEOUT = 3
-# Keep each enriched profile short: the LLM sees up to 15 candidates and the whole
-# prompt must stay well below Groq's free-tier token-per-minute limit, so a full
-# multi-thousand-character page dump would blow the budget (HTTP 413/429). The
-# extracted "Опыт работы" block is hoisted to the very top of this summary so it is
-# never truncated away.
-MAX_PROFILE_CHARS = 350
-# Cap on how many individual candidate profiles are forwarded to the LLM. Kept at
-# 15 so 15 * 350 chars stays at roughly 2,500 tokens.
+# Per-candidate profile text cap (1400 chars): keeps title, city, salary, status,
+# age/experience, last-update year and skills/about without dumping full pages.
+MAX_PROFILE_CHARS = 1400
+# Cap on how many individual candidate profiles are forwarded to the LLM.
 MAX_INDIVIDUAL_PROFILES = 15
 # When at least this many genuine individual candidate profiles were expanded, the
 # unexpanded category/batch URLs are dropped entirely so the LLM only sees people.
@@ -226,7 +222,7 @@ def extract_profile_text(html: str, limit: Optional[int] = MAX_PROFILE_CHARS) ->
 
     Pass ``limit=None`` to get the FULL page text — used to scan the whole page
     for markers such as "не ищет работу" and the activity date *before* the
-    350-char truncation, so nothing past the cut-off is ever missed.
+    1400-char truncation, so nothing past the cut-off is ever missed.
     """
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(_STRIP_TAGS):
@@ -352,9 +348,12 @@ def _stub_survives_failed_enrichment(
     ).lower()
     if _INACTIVE_MARKER in text:
         return False
-    if _snippet_has_stale_year(text):
+    is_pvz = filters is not None and common.is_pvz_filters(filters)
+    if not is_pvz and _snippet_has_stale_year(text):
         return False
     if filters is not None and common.is_pvz_filters(filters):
+        if not _passes_pvz_strict(item, filters):
+            return False
         if common.is_pvz_profile_match(item.get("title"), item.get("about")):
             return _candidate_detail_chars(item) >= MIN_PVZ_SNIPPET_CHARS
     if _is_blocked_board_url(url):
@@ -390,6 +389,8 @@ def _is_geographically_valid(
     target_city = filters.get("city")
     if not target_city:
         return True
+    if common.is_pvz_filters(filters):
+        return common.is_pvz_geographically_valid(item, target_city)
 
     text = _normalise_activity_text(
         " ".join(
@@ -433,6 +434,44 @@ def _is_geographically_valid(
     if _RELOCATION_RE.search(lowered) and not local_mentions and not candidate_city:
         return False
 
+    return True
+
+
+_PVZ_STATUS_RE = re.compile(
+    r"(активно\s+ищет\s+работу|ищет\s+работу|рассматривает\s+предложения|"
+    r"готов\s+к\s+работе|не\s+ищет\s+работу)",
+    re.IGNORECASE,
+)
+
+
+def _status_from_text(text: str) -> Optional[str]:
+    """Extract a short job-search status token from profile text, if present."""
+    match = _PVZ_STATUS_RE.search(_normalise_activity_text(text))
+    return match.group(1).capitalize() if match else None
+
+
+def _passes_pvz_strict(item: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Strict PVZ anti-garbage, budget, age, freshness and level gate.
+
+    Applied to both snippet-only stubs and enriched profiles before they reach
+    the LLM. Non-PVZ searches never call this helper.
+    """
+    if not common.is_pvz_filters(filters):
+        return True
+    if common.has_pvz_garbage_markers(item):
+        return False
+    if _is_inactive(item.get("title"), item.get("about")):
+        return False
+    if common.candidate_is_under_18(item):
+        return False
+    if not common.pvz_salary_within_budget(item, filters):
+        return False
+    if common.is_pvz_stale(item):
+        return False
+    if llm_service.is_overqualified(item):
+        return False
+    if common.is_pvz_filler(item):
+        return False
     return True
 
 
@@ -566,24 +605,34 @@ def _build_summary(
     body: Optional[str],
     limit: int = MAX_PROFILE_CHARS,
     activity: Optional[str] = None,
+    city: Optional[str] = None,
+    status: Optional[str] = None,
+    skills: Optional[list[Any]] = None,
 ) -> Optional[str]:
-    """Build a candidate summary with Title/Age/Salary and the experience block first.
+    """Build a compact essential-fields summary capped at ``limit`` (1400 chars).
 
-    The extracted "Опыт работы" block is placed right after the title, age and
-    salary so a long page body can never truncate it away; the parsed
-    activity/update token (recency) follows it, still near the top of the summary.
+    Essential fields (title, city, salary, status, age, experience, last-updated
+    year/token, skills) are hoisted to the top so a long page body can never
+    truncate them away; skills/about/body text follows and is cut at 1400 chars.
     """
     head = []
     if title:
         head.append(str(title).strip())
-    if age:
-        head.append(f"{age} лет")
+    if city:
+        head.append(f"г. {str(city).strip()}")
     if salary:
         head.append(f"{salary} ₽")
+    if status:
+        head.append(str(status).strip())
+    if age:
+        head.append(f"{age} лет")
     if experience_block:
         head.append(str(experience_block).strip())
     if activity:
         head.append(str(activity).strip())
+    clean_skills = [str(s).strip() for s in (skills or []) if str(s or "").strip()]
+    if clean_skills:
+        head.append("Навыки: " + ", ".join(clean_skills[:15]))
     prefix = ". ".join(part for part in head if part)
     rest = re.sub(r"\s+", " ", str(body or "")).strip()
     combined = f"{prefix}. {rest}".strip() if rest else prefix
@@ -856,6 +905,19 @@ async def resolve_profiles(
         for item in raw_items
         if not is_individual_url(str(item.get("resume_url") or ""))
     }
+    pvz_mode = common.is_pvz_filters(filters)
+
+    def _prefetch_pvz_ok(item: dict[str, Any]) -> bool:
+        if not pvz_mode:
+            return True
+        if common.has_pvz_garbage_markers(item) or _is_inactive(item.get("title"), item.get("about")):
+            return False
+        if common.candidate_is_under_18(item) or not common.pvz_salary_within_budget(item, filters):
+            return False
+        if common.is_pvz_stale(item) or llm_service.is_overqualified(item):
+            return False
+        return True
+
     targets = [
         item
         for item in raw_items
@@ -866,6 +928,7 @@ async def resolve_profiles(
             item.get("title"), item.get("name"), item.get("about")
         )
         and _is_geographically_valid(item, filters)
+        and _prefetch_pvz_ok(item)
     ]
     if not targets:
         return []
@@ -881,6 +944,7 @@ async def resolve_profiles(
 
     resolved: list[dict[str, Any]] = []
     seen: set[str] = set()
+    seen_person_keys: set[tuple] = set()
 
     def _add(candidate: dict[str, Any]) -> None:
         url = candidate.get("resume_url")
@@ -895,6 +959,13 @@ async def resolve_profiles(
             )
         ):
             return
+        if pvz_mode:
+            if not _is_geographically_valid(candidate, filters) or not _passes_pvz_strict(candidate, filters):
+                return
+            person_keys = common.candidate_dedup_keys(candidate)
+            if person_keys and (person_keys & seen_person_keys):
+                return
+            seen_person_keys.update(person_keys)
         seen.add(url)
         resolved.append(candidate)
 
@@ -933,9 +1004,9 @@ async def resolve_profiles(
             continue
 
         if is_individual_url(url):
-            # Scan the FULL page text (before the 350-char truncation) so a
+            # Scan the FULL page text (before the 1400-char truncation) so a
             # "не ищет работу" marker anywhere on the page drops the candidate,
-            # and the activity date is read even when it sits past char 350.
+            # and the activity date is read even when it sits past char 1400.
             full_text = extract_profile_text(page, limit=None)
             if _is_inactive(item.get("title"), item.get("about"), full_text):
                 # Inactive candidate ("не ищет работу") -> dropped before scoring.
@@ -943,17 +1014,34 @@ async def resolve_profiles(
                     trace.warn("enrich", f"неактивный кандидат (не ищет работу): {url}")
                 continue
             activity = extract_activity(full_text)
+            salary = item.get("salary") or common.candidate_salary(
+                {**item, "about": full_text[:1500]}
+            )
+            age = item.get("age") or common.candidate_age(
+                {**item, "about": full_text[:600]}
+            )
+            last_active_year = (
+                activity[0] if activity else item.get("last_active_year")
+            )
             summary = _build_summary(
                 item.get("title"),
-                item.get("age"),
-                item.get("salary"),
+                age,
+                salary,
                 extract_experience_block(page),
                 full_text,
                 activity=_activity_token(activity),
+                city=item.get("city") or filters.get("city"),
+                status=_status_from_text(full_text),
+                skills=item.get("skills") or [],
             )
-            item = {**item, "last_active_year": activity[0] if activity else None}
+            item = {
+                **item,
+                "age": age,
+                "salary": salary,
+                "last_active_year": last_active_year,
+            }
             if summary:
-                item = {**item, "about": summary}
+                item = {**item, "about": summary[:MAX_PROFILE_CHARS]}
             _add(item)
             if trace:
                 trace.enrich_ok += 1
@@ -996,17 +1084,22 @@ async def resolve_profiles(
     now = datetime.now(timezone.utc)
     current_year = now.year
     before_stale = len(resolved)
-    resolved = _drop_stale(resolved, current_year)
-    dated_dropped = []
-    for c in resolved:
-        full = _normalise_activity_text(
-            " ".join(str(c.get(f) or "") for f in ("title", "about", "location", "city_text"))
-        )
-        if _is_stale_by_date(full, now):
-            dated_dropped.append(c)
-    if dated_dropped:
-        drop_urls = {c.get("resume_url") for c in dated_dropped}
-        resolved = [c for c in resolved if c.get("resume_url") not in drop_urls]
+    if pvz_mode:
+        # PVZ rule: ban activity years <2024 (require 2024-2026), not <2025.
+        resolved = [c for c in resolved if not common.is_pvz_stale(c)]
+        resolved = [c for c in resolved if _passes_pvz_strict(c, filters)]
+    else:
+        resolved = _drop_stale(resolved, current_year)
+        dated_dropped = []
+        for c in resolved:
+            full = _normalise_activity_text(
+                " ".join(str(c.get(f) or "") for f in ("title", "about", "location", "city_text"))
+            )
+            if _is_stale_by_date(full, now):
+                dated_dropped.append(c)
+        if dated_dropped:
+            drop_urls = {c.get("resume_url") for c in dated_dropped}
+            resolved = [c for c in resolved if c.get("resume_url") not in drop_urls]
     if trace and len(resolved) < before_stale:
         trace.warn(
             "enrich",
@@ -1034,6 +1127,8 @@ async def resolve_profiles(
             f"отфильтрованы кандидаты из других регионов: {before_geo - len(resolved)}",
         )
     ordered = _prioritise_profiles(resolved)
+    if pvz_mode:
+        ordered = common.dedup_candidates(ordered)
     logger.info(
         "Resolved %s candidates from %s fetched pages (%s individual, %s batch).",
         len(ordered),
@@ -1095,6 +1190,8 @@ async def collect_resumes(
 
     collected: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
+    seen_person_keys: set[tuple] = set()
+    pvz_mode = common.is_pvz_filters(filters)
     sources: list[str] = []
     survived: dict[str, int] = {}
 
@@ -1107,6 +1204,12 @@ async def collect_resumes(
             url = item.get("resume_url")
             if not url or url in seen_urls:
                 continue
+            if pvz_mode:
+                person_keys = common.candidate_dedup_keys(item)
+                if person_keys and (person_keys & seen_person_keys):
+                    seen_urls.add(url)
+                    continue
+                seen_person_keys.update(person_keys)
             seen_urls.add(url)
             collected.append(item)
             kept += 1
