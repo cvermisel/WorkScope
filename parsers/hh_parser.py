@@ -44,10 +44,9 @@ ORDER_BY_FRESH = "publication_time"
 # merely mention the words somewhere in the body. PVZ roles relax this below.
 SEARCH_FIELD_NAME = "name"
 
-# PVZ roles search BOTH the title and the resume body/description so candidates
-# titled "Продавец-кассир", "Администратор" or "Менеджер по работе с клиентами"
-# whose body mentions ПВЗ / Wildberries / Ozon are not excluded by title-only search.
-PVZ_SEARCH_FIELDS = ("name", "description")
+# Broad retail terms let HH return regional resumes even when candidates do not
+# mention ПВЗ explicitly.
+PVZ_SEARCH_PHRASES = ("Wildberries", "Ozon", "продавец кассир", "администратор")
 
 # Official HH JSON API /resumes field-scope triad (text.field / text.logic /
 # text.period — HH ignores the web-only ``search_field`` query argument).
@@ -67,18 +66,15 @@ def is_pvz_role(role: Any) -> bool:
 def _apply_search_scope(
     params: dict[str, Any], filters: dict[str, Any], *, is_api: bool
 ) -> None:
-    """Title-only scope for normal roles; title+body with any-logic for PVZ."""
+    """Title-only scope for normal roles; everywhere with any-logic for PVZ."""
     if not common.is_pvz_filters(filters):
         params["search_field"] = SEARCH_FIELD_NAME
         return
+    params["text.field"] = PVZ_API_TEXT_FIELD
+    params["text.logic"] = PVZ_API_TEXT_LOGIC
     if is_api:
         # HH API requires the full text.* triad together with text.
-        params["text.field"] = PVZ_API_TEXT_FIELD
-        params["text.logic"] = PVZ_API_TEXT_LOGIC
         params["text.period"] = PVZ_API_TEXT_PERIOD
-    else:
-        params["search_field"] = list(PVZ_SEARCH_FIELDS)
-        params["logic"] = "any"
 
 # Cache of city -> area id (including negative results) to avoid repeat calls.
 _area_cache: dict[str, Optional[int]] = {}
@@ -219,13 +215,10 @@ async def search_resumes(
     ``order_by=publication_time`` so the fallback surfaces the freshest active
     candidates for the target role in the target city. Non-PVZ roles keep
     ``search_field=name`` and ``MAX_PHRASES`` synonyms; PVZ roles fan out across
-    four short phrases ("оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon")
-    over title+body with ``text.logic=any`` so regional cities return resumes.
+    broad retail terms with ``text.field=everywhere`` and ``text.logic=any``.
     """
     if common.is_pvz_filters(filters):
-        phrases = common.pvz_search_phrases(
-            filters, limit=len(common.PVZ_PLAIN_PHRASES)
-        ) or [""]
+        phrases = list(PVZ_SEARCH_PHRASES)
     else:
         phrases = common.search_phrases(filters, limit=MAX_PHRASES) or [""]
     fallback_role = _fallback_role_text(filters)
@@ -291,7 +284,7 @@ async def _search_api(
     }
     if phrase:
         params["text"] = phrase
-        # Title-only for non-PVZ roles; relaxed to title+body for PVZ roles.
+        # Title-only for non-PVZ roles; search everywhere for PVZ roles.
         _apply_search_scope(params, filters, is_api=True)
     if area is not None:
         params["area"] = area
@@ -328,7 +321,7 @@ async def _search_web(
     }
     if phrase:
         params["text"] = phrase
-        # Title-only for non-PVZ roles; title+description for PVZ on web search.
+        # Title-only for non-PVZ roles; search everywhere for PVZ roles.
         _apply_search_scope(params, filters, is_api=False)
     if area is not None:
         params["area"] = area

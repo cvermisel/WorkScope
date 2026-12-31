@@ -387,7 +387,7 @@ class TestHhTitleOnlyRelaxation(unittest.TestCase):
             self.assertEqual(params.get("search_field"), "name")
             self.assertNotIn("text.field", params)
             self.assertEqual(params.get("order_by"), "publication_time")
-        expected_phrases = {"оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon"}
+        expected_phrases = {"Wildberries", "Ozon", "продавец кассир", "администратор"}
         for kind, params in pvz_calls:
             self.assertEqual(params.get("order_by"), "publication_time")
             self.assertEqual(params.get("area"), 64)
@@ -402,11 +402,9 @@ class TestHhTitleOnlyRelaxation(unittest.TestCase):
                 self.assertEqual(params.get("text.logic"), "any")
                 self.assertEqual(params.get("text.period"), "all_time")
             else:
-                sf = params.get("search_field")
-                self.assertNotEqual(sf, "name")
-                self.assertIn("name", sf)
-                self.assertIn("description", sf)
-                self.assertEqual(params.get("logic"), "any")
+                self.assertEqual(params.get("text.field"), "everywhere")
+                self.assertEqual(params.get("text.logic"), "any")
+                self.assertNotIn("search_field", params)
         api_texts = {p.get("text") for k, p in pvz_calls if k == "api"}
         self.assertEqual(api_texts, expected_phrases)
         web_texts = {p.get("text") for k, p in pvz_calls if k == "web"}
@@ -1492,44 +1490,123 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
         self.assertEqual(len(seen_llm_ids), 3)
         self.assertEqual(len(scored), 3)
 
+    def test_short_serper_stubs_from_blocked_boards_reach_llm_after_fetch_failure(self):
+        filters = {
+            "city": "Иркутск",
+            "keywords": ["Оператор ПВЗ ozon"],
+            "salary_max": 60000,
+        }
+        organic = [
+            {
+                "link": "https://www.avito.ru/irkutsk/rezume/prodavec_2234567890",
+                "title": "Продавец-кассир",
+                "snippet": "Опыт в рознице, касса и обслуживание покупателей",
+            },
+            {
+                "link": "https://gorodrabot.ru/resume/12345678",
+                "title": "Продавец-кассир",
+                "snippet": "Опыт в рознице, касса и обслуживание покупателей",
+            },
+            {
+                "link": "https://irkutsk.superjob.ru/resume/prodavec-333333333.html",
+                "title": "Продавец-кассир",
+                "snippet": "Опыт в рознице, касса и обслуживание покупателей",
+            },
+        ]
+        serper_out, _trace, _ = self._run_serper_with_organic(filters, organic)
+        self.assertEqual(len(serper_out), 3)
+
+        async def fail_fetch(session, url):
+            return None
+
+        orig_fetch = aggregator._fetch_page_html
+        orig_session = common.new_session
+        aggregator._fetch_page_html = fail_fetch
+        common.new_session = self._fake_session_factory()
+        try:
+            resolved = asyncio.run(
+                aggregator.resolve_profiles(serper_out, dict(filters))
+            )
+        finally:
+            aggregator._fetch_page_html = orig_fetch
+            common.new_session = orig_session
+
+        self.assertEqual(
+            {candidate["resume_url"] for candidate in resolved},
+            {item["link"] for item in organic},
+        )
+
+        seen_llm_ids = []
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            candidates = payload["candidates"]
+            seen_llm_ids.extend(candidate["id"] for candidate in candidates)
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "id": candidate["id"],
+                            "score": 7,
+                            "experience": "Опыт в рознице",
+                            "pros": ["Опыт работы с кассой"],
+                            "risks": [],
+                            "question": "Когда готовы выйти?",
+                        }
+                        for candidate in candidates
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        orig_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            scored = asyncio.run(llm_service.score_resumes(filters, resolved))
+        finally:
+            llm_service._chat_json = orig_chat
+
+        self.assertEqual(len(seen_llm_ids), 3)
+        self.assertEqual(len(scored), 3)
+
     def test_hh_regional_pvz_fallback_returns_resumes_with_any_logic(self):
         filters = {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}
         api_calls = []
+        web_calls = []
         phrase_ids = {
-            "оператор ПВЗ": "1010101010101010",
-            "пункт выдачи": "2020202020202020",
-            "Wildberries": "3030303030303030",
-            "Ozon": "4040404040404040",
+            "Wildberries": "1010101010101010",
+            "Ozon": "2020202020202020",
+            "продавец кассир": "3030303030303030",
+            "администратор": "4040404040404040",
         }
 
         async def fake_fetch_json(session, url, params=None, headers=None, **kw):
             params = dict(params or {})
             api_calls.append(params)
-            # Simulate regional Irkutsk HH behaviour: strict AND on multi-word
-            # phrases returns 0 resumes; OR logic / short phrases find people.
-            phrase = params.get("text")
-            if params.get("text.logic") == "all" and phrase in ("оператор ПВЗ", "пункт выдачи"):
-                return {"items": []}
-            rid = phrase_ids.get(phrase)
-            if not rid:
-                return {"items": []}
-            return {
-                "items": [
-                    {
-                        "id": rid,
-                        "first_name": "Иван",
-                        "last_name": f"Петров{rid[:2]}",
-                        "title": "Продавец-кассир ПВЗ",
-                        "area": {"name": "Иркутск"},
-                        "salary": {"amount": 48000},
-                        "skills": [{"name": "Wildberries"}],
-                        "alternate_url": f"https://hh.ru/resume/{rid}",
-                    }
-                ]
-            }
+            return {"items": []}
 
         async def fake_fetch_html(session, url, params=None, headers=None, **kw):
-            return "<html><body></body></html>"
+            web_calls.append(dict(params or {}))
+            return str((params or {}).get("text") or "")
+
+        def fake_parse_web_html(html, filters, limit):
+            rid = phrase_ids.get(html)
+            if not rid:
+                return []
+            return [
+                {
+                    "id": rid,
+                    "name": "Иван Петров",
+                    "title": "Продавец-кассир",
+                    "city": filters["city"],
+                    "salary": None,
+                    "experience_years": None,
+                    "skills": [],
+                    "about": "Опыт в рознице и кассовом обслуживании",
+                    "resume_url": f"https://hh.ru/resume/{rid}",
+                    "source": "HH.ru",
+                }
+            ][:limit]
 
         class _Session:
             async def close(self):
@@ -1539,6 +1616,7 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
         orig_html = common.fetch_html
         orig_session = common.new_session
         orig_resolve = hh_parser._resolve_area
+        orig_parse = hh_parser._parse_web_html
 
         async def fake_resolve(session, city):
             return 64
@@ -1547,6 +1625,7 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
         common.fetch_html = fake_fetch_html
         common.new_session = lambda: _Session()
         hh_parser._resolve_area = fake_resolve
+        hh_parser._parse_web_html = fake_parse_web_html
         try:
             out = asyncio.run(hh_parser.search_resumes(filters, limit=25))
         finally:
@@ -1554,15 +1633,19 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
             common.fetch_html = orig_html
             common.new_session = orig_session
             hh_parser._resolve_area = orig_resolve
+            hh_parser._parse_web_html = orig_parse
 
         self.assertGreater(len(out), 0)
         self.assertEqual(len(out), 4)
         self.assertEqual(len({c["resume_url"] for c in out}), 4)
         self.assertEqual({p["text"] for p in api_calls}, set(phrase_ids))
-        for params in api_calls:
+        self.assertEqual({p["text"] for p in web_calls}, set(phrase_ids))
+        for params in api_calls + web_calls:
+            self.assertEqual(params["text.field"], "everywhere")
             self.assertEqual(params["text.logic"], "any")
             self.assertEqual(params["area"], 64)
             self.assertEqual(params["order_by"], "publication_time")
+        self.assertTrue(all(candidate["city"] == "Иркутск" for candidate in out))
 
 
 class TestPvzStrictRoleFit(unittest.TestCase):

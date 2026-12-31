@@ -81,7 +81,13 @@ MIN_ENRICHED_CHARS = 80
 # boards never silently drop their whole yield while HH.ru profiles enrich fine.
 BLOCKED_BOARD_MIN_SNIPPET_CHARS = 35
 # Root domains of the boards known to block direct HTML fetching from cloud IPs.
-_BLOCKED_BOARD_ROOTS = ("avito.ru", "superjob.ru", "rabota.ru", "zarplata.ru")
+_BLOCKED_BOARD_ROOTS = (
+    "avito.ru",
+    "gorodrabot.ru",
+    "superjob.ru",
+    "rabota.ru",
+    "zarplata.ru",
+)
 
 # --- Recency / zombie-resume filtering ----------------------------------------
 # A resume whose last activity/update year is older than
@@ -281,11 +287,10 @@ def _candidate_detail_chars(item: dict[str, Any]) -> int:
 
 
 def _is_blocked_board_url(url: str) -> bool:
-    """True for Avito / SuperJob / Rabota.ru / Zarplata.ru URLs (any subdomain).
+    """True for blocked resume-board URLs (including any subdomain).
 
-    These four boards block direct HTML scraping from Render's US IP, so a failed
-    profile fetch there is expected and must never drop the candidate as long as
-    its Google title + snippet look like a genuine resume.
+    These boards block direct HTML scraping from Render's US IP, so a failed
+    profile fetch there is expected and must not drop a genuine resume stub.
     """
     host = (urlparse(url or "").hostname or "").lower()
     return any(
@@ -345,11 +350,11 @@ def _stub_survives_failed_enrichment(
       snippet/body mentions ПВЗ / Wildberries / Ozon / Яндекс Маркет etc. is kept
       with ``MIN_PVZ_SNIPPET_CHARS`` characters even if its title is
       "Продавец-кассир", "Администратор" or "Менеджер по работе с клиентами";
-    * for the four boards that block direct HTML (Avito/SuperJob/Rabota/Zarplata)
+    * for boards that block direct HTML (including Avito/GorodRabot/SuperJob)
       the Google title + snippet is preserved whenever it carries at least
-      ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and shows no stale activity
-      year — these candidates would otherwise ALL vanish because their pages can
-      never be fetched from a cloud IP;
+      ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and passes the relevant
+      freshness checks — these candidates would otherwise vanish because their
+      pages cannot be fetched from a cloud IP;
     * every other non-PVZ case keeps the stricter ``MIN_ENRICHED_CHARS`` bar.
     """
     url = str(item.get("resume_url") or "")
@@ -898,9 +903,9 @@ async def resolve_profiles(
       * a fetched listing page with no parseable cards → kept as a last-resort
         board batch entry;
       * a URL whose HTML fetch fails (403/timeout — Render's US IP is blocked by
-        HH) → a category/listing URL is always dropped; for the four boards that
-        block direct scraping from cloud IPs (Avito/SuperJob/Rabota.ru/
-        Zarplata.ru) the candidate is NEVER dropped — its Google title + snippet
+        HH) → a category/listing URL is always dropped; for boards that block
+        direct scraping from cloud IPs (including Avito/GorodRabot/SuperJob) the
+        candidate's Google title + snippet
         are preserved (>= BLOCKED_BOARD_MIN_SNIPPET_CHARS characters, no "не
         ищет работу" marker, no stale activity year) so llm_service can score it
         alongside HH.ru candidates; other boards keep the stricter
@@ -995,9 +1000,9 @@ async def resolve_profiles(
 
         if page is None:
             # HTML enrichment failed (Render's US IP is blocked by HH, or a
-            # timeout). A category/listing URL is always dropped. For the four
-            # boards that block direct scraping from cloud IPs (Avito/SuperJob/
-            # Rabota.ru/Zarplata.ru) the candidate is NEVER dropped: its Google
+            # timeout). A category/listing URL is always dropped. For boards
+            # that block direct scraping from cloud IPs (including
+            # Avito/GorodRabot/SuperJob), the candidate's Google
             # title + snippet are preserved so llm_service can still score it
             # alongside HH.ru candidates (>= 35 chars, not "не ищет работу", no
             # stale activity year). Other boards keep the stricter detail bar.
