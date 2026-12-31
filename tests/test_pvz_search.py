@@ -168,7 +168,7 @@ class TestPvzQueryExpansion(unittest.TestCase):
     @staticmethod
     def _expected_plain(city: str) -> list[str]:
         return [
-            f"резюме оператор ПВЗ {city} hh",
+            f"резюме Wildberries Ozon {city} hh",
             f"резюме пункт выдачи {city} авито",
             f"резюме Wildberries Ozon {city} superjob",
             f"резюме продавец администратор {city} городработ",
