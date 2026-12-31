@@ -25,6 +25,13 @@ import diagnostics
 import llm_service
 from config import MAX_RAW_RESUMES
 from parsers import cities, common, hh_parser, search_api_parser
+import hh_parser as _root_hh_parser
+import search_api_parser as _root_search_api_parser
+
+_PKG_ORIG_SEARCH_RESUMES = search_api_parser.search_resumes
+_PKG_ORIG_HH_RESUMES = hh_parser.search_resumes
+_ROOT_ORIG_SEARCH_RESUMES = _root_search_api_parser.search_resumes
+_ROOT_ORIG_HH_RESUMES = _root_hh_parser.search_resumes
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,11 @@ SOURCE_TIMEOUTS: dict[str, int] = {
 }
 # Maximum number of unique real resumes forwarded to the LLM.
 MAX_RAW_PROFILES = MAX_RAW_RESUMES
+# PVZ-only pool strategy: run Serper first, top up with HH-fallback whenever fewer
+# than PVZ_HH_FALLBACK_TRIGGER raw resumes come back, and keep a pool of up to
+# PVZ_POOL_TARGET candidates for the LLM to choose its 3-4 strong cards from.
+PVZ_HH_FALLBACK_TRIGGER = 6
+PVZ_POOL_TARGET = 8
 
 # --- Full-profile enrichment ---------------------------------------------------
 # Fetch the real page for each collected URL concurrently so the LLM scores a
@@ -451,7 +463,7 @@ def _status_from_text(text: str) -> Optional[str]:
 
 
 def _passes_pvz_strict(item: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Strict PVZ anti-garbage, budget, age, freshness and level gate.
+    """Strict PVZ role-fit, anti-garbage, budget, age, freshness and level gate.
 
     Applied to both snippet-only stubs and enriched profiles before they reach
     the LLM. Non-PVZ searches never call this helper.
@@ -461,6 +473,10 @@ def _passes_pvz_strict(item: dict[str, Any], filters: dict[str, Any]) -> bool:
     if common.has_pvz_garbage_markers(item):
         return False
     if _is_inactive(item.get("title"), item.get("about")):
+        return False
+    if not common.is_pvz_role_eligible(item):
+        return False
+    if not _is_geographically_valid(item, filters):
         return False
     if common.candidate_is_under_18(item):
         return False
@@ -912,6 +928,8 @@ async def resolve_profiles(
             return True
         if common.has_pvz_garbage_markers(item) or _is_inactive(item.get("title"), item.get("about")):
             return False
+        if common.has_pvz_unrelated_role(item):
+            return False
         if common.candidate_is_under_18(item) or not common.pvz_salary_within_budget(item, filters):
             return False
         if common.is_pvz_stale(item) or llm_service.is_overqualified(item):
@@ -1159,6 +1177,143 @@ async def _guarded(
         return []
 
 
+def _pick_pvz_parser_fn(
+    pkg_fn: ParserCallable,
+    root_fn: ParserCallable,
+    pkg_orig: ParserCallable,
+    root_orig: ParserCallable,
+) -> ParserCallable:
+    """Pick the monkeypatched parser implementation (root or parsers package).
+
+    Root ``aggregator.py`` imports parsers from ``parsers.`` while many callers
+    and tests monkeypatch root ``search_api_parser`` / ``hh_parser``. Honouring
+    either patched attribute (and defaulting to ``parsers.`` otherwise) keeps
+    monkeypatching predictable without changing production behavior.
+    """
+    if root_fn is not root_orig:
+        return root_fn
+    if pkg_fn is not pkg_orig:
+        return pkg_fn
+    return pkg_fn
+
+
+def _is_pvz_pool_item_ok(item: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Cheap pre-pool PVZ screen (URL, garbage, city, role fit) before dedup cap.
+
+    Full strict screening (budget, age, freshness, filler, level, full-page text)
+    still runs after enrichment in ``resolve_profiles`` and in ``llm_service``.
+    """
+    if not isinstance(item, dict):
+        return False
+    url = str(item.get("resume_url") or "")
+    if not url or is_banned_listing_or_vacancy_url(url) or is_listing_url(url):
+        return False
+    if _is_category_result_text(
+        item.get("title"), item.get("name"), item.get("about")
+    ):
+        return False
+    if common.has_pvz_garbage_markers(item) or _is_inactive(
+        item.get("title"), item.get("about")
+    ):
+        return False
+    if not _is_geographically_valid(item, filters):
+        return False
+    return common.is_pvz_role_eligible(item)
+
+
+async def _collect_pvz_pool(
+    filters: dict[str, Any], limit: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """PVZ-only collection: Serper first, HH-fallback top-up to a 6-8 pool.
+
+    Serper queries run via ``search_api_parser.search_resumes`` (looked up on the
+    module so callers/tests can monkeypatch it). Whenever Serper yields fewer
+    than ``PVZ_HH_FALLBACK_TRIGGER`` raw resumes (or fewer than 6 survive basic
+    dedup/quality screening), ``hh_parser.search_resumes`` runs as ``HH-fallback``
+    to top the pool up to ``PVZ_POOL_TARGET`` (6-8) distinct candidates. Non-PVZ
+    searches never take this path.
+    """
+    fetch_limit = max(int(limit or PVZ_POOL_TARGET), PVZ_POOL_TARGET * 2)
+    pool_cap = min(max(1, int(limit or PVZ_POOL_TARGET)), PVZ_POOL_TARGET)
+
+    serper_fn = _pick_pvz_parser_fn(
+        search_api_parser.search_resumes,
+        _root_search_api_parser.search_resumes,
+        _PKG_ORIG_SEARCH_RESUMES,
+        _ROOT_ORIG_SEARCH_RESUMES,
+    )
+    hh_fn = _pick_pvz_parser_fn(
+        hh_parser.search_resumes,
+        _root_hh_parser.search_resumes,
+        _PKG_ORIG_HH_RESUMES,
+        _ROOT_ORIG_HH_RESUMES,
+    )
+
+    serper_batch = await _guarded(
+        "search_api", serper_fn, filters, fetch_limit
+    )
+    serper_raw = len(serper_batch)
+
+    collected: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_person_keys: set[tuple] = set()
+    sources: list[str] = []
+    survived = {"search_api": 0, "hh": 0}
+
+    def _extend(batch: list[dict[str, Any]], source_name: str) -> None:
+        for item in batch or []:
+            if len(collected) >= pool_cap:
+                break
+            if not _is_pvz_pool_item_ok(item, filters):
+                continue
+            url = str(item["resume_url"])
+            if url in seen_urls:
+                continue
+            person_keys = common.candidate_dedup_keys(item)
+            if person_keys and (person_keys & seen_person_keys):
+                seen_urls.add(url)
+                continue
+            seen_urls.add(url)
+            seen_person_keys.update(person_keys)
+            collected.append(item)
+            survived[source_name] += 1
+            badge = item.get("source")
+            if badge and badge not in sources:
+                sources.append(badge)
+
+    _extend(serper_batch, "search_api")
+
+    if (
+        serper_raw < PVZ_HH_FALLBACK_TRIGGER
+        or len(collected) < min(PVZ_HH_FALLBACK_TRIGGER, pool_cap)
+    ) and len(collected) < pool_cap:
+        hh_batch = await _guarded(
+            "hh", hh_fn, filters, fetch_limit
+        )
+        _extend(hh_batch, "hh")
+        logger.info(
+            "PVZ HH-fallback ran (Serper raw=%s, pool before top-up < %s).",
+            serper_raw,
+            PVZ_HH_FALLBACK_TRIGGER,
+        )
+
+    trace = diagnostics.get_trace()
+    if trace is not None:
+        trace.serper_kept = survived["search_api"]
+        trace.hh_kept = survived["hh"]
+
+    logger.info(
+        "Collected %s PVZ pool resumes from sources: %s | Serper kept=%s/%s, "
+        "HH-fallback kept=%s.",
+        len(collected),
+        sources or "none",
+        survived["search_api"],
+        serper_raw,
+        survived["hh"],
+    )
+    return collected, sources
+
+
 async def collect_resumes(
     filters: dict[str, Any], limit: int = MAX_RAW_PROFILES
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1174,7 +1329,13 @@ async def collect_resumes(
 
     Returns the deduplicated resume list and the contributing source badges,
     and logs how many Serper vs HH resumes survived deduplication.
+
+    PVZ searches use a dedicated Serper-first + HH-fallback pool (6-8 candidates)
+    via ``_collect_pvz_pool``; non-PVZ searches keep the logic below unchanged.
     """
+    if common.is_pvz_filters(filters):
+        return await _collect_pvz_pool(filters, limit)
+
     batches = await asyncio.gather(
         *(_guarded(name, parser, filters, limit) for name, parser in _SOURCES),
         return_exceptions=True,

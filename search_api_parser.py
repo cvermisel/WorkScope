@@ -175,7 +175,7 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
     city = str(filters.get("city") or "").strip()
     if common.is_pvz_filters(filters):
         raw = [
-            f"резюме Wildberries Ozon {city} hh",
+            f"резюме оператор продавец {city} hh",
             f"резюме пункт выдачи {city} авито",
             f"резюме Wildberries Ozon {city} superjob",
             f"резюме продавец администратор {city} городработ",

@@ -643,6 +643,157 @@ def is_pvz_filler(item: dict[str, Any]) -> bool:
     return False
 
 
+# --- Strict PVZ role quality: direct PVZ/WB/Ozon + transferable skills ONLY ----
+# Used by BOTH aggregator._passes_pvz_strict (pre-LLM) and llm_service._is_pvz_eligible
+# / score_resumes (LLM gate). Non-PVZ searches never call these helpers.
+
+# Unrelated profession words, word-boundary matched with explicit case endings so
+# surnames like "Поваров"/"Механиков" or phrases like "водительские права" never
+# false-positive. Checked ONLY on the candidate's profession scope (title + name,
+# plus the snippet's opening role clause when the title itself has no allowed role),
+# never on the full body — a ПВЗ operator's duties legitimately mention receiving
+# goods "от водителей" or interacting with couriers.
+_PVZ_UNRELATED_PROFESSION_RE = re.compile(
+    r"(?:"
+    r"\bводител(?:ь|я|ю|ем|е|и|ей|ям|ями|ях)\b|"
+    r"\bповар(?:а|у|ом|е|ы)?\b|\bпекар(?:ь|я|ю|ем|е)?\b|\bкондитер(?:а|у|ом|е|ы)?\b|\bсушист(?:а|у|ом|е|ы)?\b|"
+    r"\bстроител(?:ь|я|ю|ем|е|и|ей)?\b|\bсварщик(?:а|у|ом|е|и)?\b|\bмаляр(?:а|у|ом|е|ы)?\b|"
+    r"\bштукатур(?:а|у|ом|е|ы)?\b|\bкаменщик(?:а|у|ом|е|и)?\b|\bплотник(?:а|у|ом|е|и)?\b|\bпрораб(?:а|у|ом|е)?\b|"
+    r"\bпрограммист(?:а|у|ом|е|ы)?\b|\bразработчик(?:а|у|ом|е|и)?\b|\bтестировщик(?:а|у|ом|е|и)?\b|"
+    r"\bdevops\b|\bсисадмин\w*|\bсистемн\w*\s+администратор\w*|\bit[-\s]специалист\w*|"
+    r"\bбухгалтер(?:а|у|ом|е|ы)?\b|\bюрист(?:а|у|ом|е|ы)?\b|\bюрисконсульт\w*|"
+    r"\bврач(?:а|у|ом|е|и)?\b|\bмедсестр\w*|\bфельдшер\w*|\bучител(?:ь|я|ю|ем|е|и)\b|"
+    r"\bпреподавател(?:ь|я|ю|ем|е|и)\b|"
+    r"\bэлектрик(?:а|у|ом|е|и)?\b|\bсантехник(?:а|у|ом|е|и)?\b|\bавтослесар(?:ь|я|ю|ем|е|и)\b|"
+    r"\bавтомеханик\w*|\bслесар(?:ь|я|ю|ем|е|и)\b|\bтокар(?:ь|я|ю|ем|е|и)\b|\bмеханик(?:а|у|ом|е|и)?\b|"
+    r"колл[-\s]?центр\w*|call[-\s]?(?:центр|center)\w*|"
+    r"оператор\w*\s+(?:станк\w*|чпу|котельн\w*|погрузчик\w*|экскаватор\w*|"
+    r"трактор\w*|комбайн\w*|кранов\w*|крана\b|краны\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Seller-account / marketplace-account managers are NOT pickup-point staff even
+# when their snippet mentions Wildberries or Ozon. Bare "маркетплейс" (e.g. "склад
+# маркетплейса") is intentionally NOT a ban — only manager/specialist roles.
+_PVZ_SELLER_ACCOUNT_RE = re.compile(
+    r"(?:"
+    r"менеджер\w*(?:\s+[\w-]+){0,3}\s+(?:маркетплейс\w*|селлер\w*)|"
+    r"маркетплейс\w*[^.,;]{0,25}менеджер\w*|"
+    r"аккаунт[-\s]?менеджер\w*|account\s+manager\w*|"
+    r"селлер[-\s]менеджер\w*|seller\s+manager\w*|"
+    r"специалист\w*\s+по\s+(?:маркетплейс\w*|селлерам)"
+    r")",
+    re.IGNORECASE,
+)
+
+# B2B / wholesale SALES roles (not wholesale-warehouse goods receiving).
+_PVZ_B2B_HEAD_RE = re.compile(
+    r"(?:\bb2b\b|\bв2в\b|\bменеджер\w*\s+по\s+продаж\w*|"
+    r"\bменеджер\w*\s+по\s+оптов\w*|\bоптов\w+\s+продаж\w*|\bключев\w*\s+клиент\w*)",
+    re.IGNORECASE,
+)
+
+# Pickup-point desk work (NOT door-to-door "доставка") that can make a courier
+# background relevant to a ПВЗ counter.
+_PVZ_PICKUP_WORK_RE = re.compile(
+    r"(?:\bпвз|пункт\w*\s+выдач\w*|выдач\w*\s+заказ\w*)",
+    re.IGNORECASE,
+)
+_PVZ_COURIER_RE = re.compile(
+    r"(?:\bкурьер(?:а|у|ом|е|ы)?\b|\bдоставщик(?:а|у|ом|е|и)?\b)",
+    re.IGNORECASE,
+)
+
+# Allowed transferable pickup-point skill keywords (plus direct PVZ terms handled
+# by has_pvz_mention). Operates on ё->е normalised lowercase text so "приёмка"
+# matches via "приемк".
+_PVZ_TRANSFERABLE_RE = re.compile(
+    r"(?:продав\w*|кассир\w*|\bкасс[аы]\b|администратор\w*|оператор\w*|кладовщ\w*|"
+    r"приемк\w*|прием\w*\s+товар\w*|выдач\w*\s+заказ\w*|пункт\w*\s+выдач\w*|"
+    r"менеджер\w*\s+по\s+работе\s+с\s+клиент\w*)",
+    re.IGNORECASE,
+)
+
+
+def _pvz_role_texts(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (title_norm, headline_norm, full_norm) with ё->е and clean spaces."""
+    title_norm = _norm_lower(item.get("title"))
+    name_norm = _norm_lower(item.get("name"))
+    raw_skills = item.get("skills") or []
+    if isinstance(raw_skills, (list, tuple, set)):
+        skills_norm = " ".join(
+            str(s.get("name") or "") if isinstance(s, dict) else str(s or "")
+            for s in raw_skills
+        )
+    else:
+        skills_norm = str(raw_skills)
+    skills_norm = _norm_lower(skills_norm)
+    about_norm = _norm_lower(item.get("about"))
+    headline = re.sub(r"\s+", " ", f"{title_norm} {name_norm}").strip()
+    full = re.sub(r"\s+", " ", f"{headline} {about_norm} {skills_norm}").strip()
+    return title_norm, headline, full
+
+
+def has_pvz_unrelated_role(item: dict[str, Any]) -> bool:
+    """True when the candidate's stated profession is outside PVZ/adjacent roles.
+
+    Used on its own by pre-fetch skipping (where a non-descript title such as
+    "Резюме" may still hide a PVZ body), and by ``is_pvz_role_eligible``.
+    """
+    title_norm, headline, full = _pvz_role_texts(item)
+    about_norm = _norm_lower(item.get("about"))
+    about_head = re.split(r"[.,;|•\n]", about_norm, maxsplit=1)[0].strip()[:80]
+    title_has_allowed_hint = has_pvz_mention(title_norm) or bool(
+        _PVZ_TRANSFERABLE_RE.search(title_norm)
+    )
+    scope = (
+        headline
+        if title_has_allowed_hint
+        else f"{headline} {about_head}".strip()
+    )
+
+    if _PVZ_SELLER_ACCOUNT_RE.search(scope) or _PVZ_B2B_HEAD_RE.search(scope):
+        return True
+    if _PVZ_UNRELATED_PROFESSION_RE.search(scope):
+        return True
+    if _PVZ_COURIER_RE.search(scope) and not _PVZ_PICKUP_WORK_RE.search(full):
+        return True
+    return False
+
+
+def is_pvz_direct_experience(item: dict[str, Any]) -> bool:
+    """True for direct PVZ / pickup-point / Wildberries / WB / Ozon evidence.
+
+    These candidates belong in the 8-10/10 scoring tier ahead of transferable
+    retail/cashier/goods-receiving candidates (6-8/10).
+    """
+    _title_norm, _headline, full = _pvz_role_texts(item)
+    return has_pvz_mention(full)
+
+
+def is_pvz_role_eligible(item: dict[str, Any]) -> bool:
+    """Strict PVZ profession gate: direct PVZ/WB/Ozon OR transferable skills ONLY.
+
+    Allowed: direct ПВЗ / пункт выдачи / Wildberries / WB / Ozon experience, or
+    transferable pickup-point skills — retail seller/cashier (продавец, кассир),
+    order pickup/dispatch (выдача заказов, пункт выдачи), warehouse/goods receiving
+    (кладовщик, приёмка), customer-service administrator (администратор,
+    менеджер по работе с клиентами), operator.
+
+    Strictly rejected even if their snippet mentions Wildberries/Ozon/маркетплейс:
+    drivers (водитель), couriers without pickup-point work, cooks, builders, IT,
+    B2B / wholesale sales, marketplace seller-account managers (менеджер
+    маркетплейсов / селлеров), and unrelated machine/call-centre operators.
+    """
+    if has_pvz_unrelated_role(item):
+        return False
+    _title_norm, _headline, full = _pvz_role_texts(item)
+    if has_pvz_mention(full):
+        return True
+    return bool(_PVZ_TRANSFERABLE_RE.search(full))
+
+
 def _clean_name_key(raw_name: Any) -> Optional[str]:
     norm = re.sub(r"[^\w\s-]", " ", _norm_lower(raw_name))
     norm = re.sub(r"\s+", " ", norm).strip()

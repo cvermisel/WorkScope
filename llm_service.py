@@ -224,36 +224,55 @@ def _normalise_ws(text: Any) -> str:
     ).strip()
 
 
-# Appended to the scoring system prompt ONLY for PVZ-role searches. Relaxes the
-# title-only relevance requirement so PVZ evidence in the snippet/resume body is
-# treated as a full match, while keeping geo/inactive/catalog/grade bans strict.
+# Appended to the scoring system prompt ONLY for PVZ-role searches. Keeps the
+# 8-10 direct PVZ tier first, adds a 6-8 transferable retail/receiving tier, and
+# hard-bans unrelated professions (even when WB/Ozon appear in their snippet).
 _PVZ_SCORE_SYSTEM_ADDENDUM = (
-    " PVZ ROLE MATCHING RULE (APPLIES ONLY TO THIS PVZ SEARCH AND RELAXES TITLE-ONLY "
-    "MATCHING): the requested role is a pickup-point (ПВЗ) / marketplace delivery "
-    "position (ПВЗ, пункт выдачи, Wildberries/WB, Ozon, Яндекс Маркет, оператор "
-    "выдачи, менеджер по работе с клиентами). Do NOT require ПВЗ or the exact "
-    "requested role name in the candidate's job title: a PVZ keyword appearing in "
-    "the snippet or resume body (\"about\" / summary) is sufficient evidence of "
-    "role match. Specifically ACCEPT candidates whose title is \"Продавец-кассир\", "
-    "\"Продавец\", \"Кассир\", \"Администратор\", \"Менеджер по работе с клиентами\", "
-    "\"Оператор выдачи\" or \"Сотрудник ПВЗ\" when their snippet or body mentions "
-    "ПВЗ, пункт выдачи заказов, выдача заказов, Wildberries, Ozon/Озон, Яндекс Маркет "
-    "or pickup-point work — give these FULL match scores of 7-9 (8-10 with solid "
-    "PVZ/marketplace experience and stable tenure) rather than scoring them 1 as "
-    "an unrelated profession or capping them at 5-6 for a non-exact title. "
-    "All strict rules still apply unchanged: score 1 for 'не ищет работу', "
-    "non-local residence (relocation willingness does not count), catalog/listing "
-    "URLs or titles, and overqualified executives/managers (директор, управляющий, "
-    "руководитель) who do not fit line staff. "
-    "STRICT PVZ GATES: score 1 for candidates under 18 years old (financial "
-    "liability requires 18+); score 1 for candidates living outside the target "
-    "city and its commuter suburbs even when they write 'готов к переезду' or "
-    "'переезд возможен'; score 1 when expected salary exceeds the employer budget "
-    "by more than 15% (unspecified salary is acceptable); score 1 for employer "
-    "vacancies ('требуется', 'мы предлагаем', 'условия работы'), resume catalogs, "
-    "inactive profiles, resumes last updated before 2024, empty 2-word filler "
-    "resumes, and overqualified executives ('региональный директор', "
-    "'руководитель сети', 'директор склада'). Never return duplicate people."
+    " PVZ ROLE MATCHING RULE (APPLIES ONLY TO THIS PVZ SEARCH AND OVERRIDES GENERIC "
+    "ADJACENT-ROLE RULES ABOVE): the requested role is a pickup-point (ПВЗ) "
+    "operator / marketplace pickup position (ПВЗ, пункт выдачи, Wildberries/WB, "
+    "Ozon, Яндекс Маркет). Do NOT require ПВЗ in the candidate's job title. "
+    "ALLOWED PROFESSIONS ONLY (strict whitelist): candidates with direct ПВЗ / "
+    "пункт выдачи / Wildberries / WB / Ozon experience OR transferable "
+    "pickup-point skills ONLY — keywords/skills: пвз, пункт выдачи, wildberries, "
+    "ozon, продавец (incl. \"Продавец-кассир\", \"Продавец\"), кассир, "
+    "администратор (\"Администратор\", \"Администратор пункта выдачи\"), оператор "
+    "(\"Оператор выдачи\", оператор ПВЗ), кладовщик, приёмка (goods receiving), "
+    "выдача заказов, менеджер по работе с клиентами (\"Менеджер по работе с "
+    "клиентами\"). A PVZ keyword or transferable skill in the snippet or resume "
+    "body (\"about\" / summary) is sufficient evidence of role match. "
+    "SCORING TIERS & RANK ORDER: (1) rank direct Wildberries/Ozon/ПВЗ experience "
+    "FIRST with scores 8-10 (8-10/10 tier, best tier 9-10 for stable 1+ year "
+    "pickup-point tenure, clean salary fit and active 2024-2026 profile); "
+    "(2) strong transferable retail seller/cashier, order pickup/dispatch, "
+    "warehouse goods receiving (кладовщик/приёмка) or customer-service "
+    "administrator (менеджер по работе с клиентами) candidates score 6-8 "
+    "(6-8/10 tier — give solid transferable candidates 6, 7 or 8, NEVER 5 and "
+    "never cap them at 5-6 for a non-exact title). From the 6-8 pool select the "
+    "3-4 strongest candidates (up to 4 cards total, never more than 4). "
+    "STRICT REJECTION — SCORE 1 AND NEVER OUTPUT (even if the snippet mentions "
+    "Wildberries, Ozon or маркетплейс): unrelated professions such as водитель "
+    "(drivers), курьер without pickup-point desk work (delivery couriers), повар "
+    "or any food-production staff, строитель/сварщик/маляр/сантехник (builders, "
+    "welders, trades), IT/программист/разработчик, бухгалтер, B2B or wholesale "
+    "sales (менеджер по продажам, оптовые продажи, B2B), and marketplace "
+    "seller-account managers (\"менеджер маркетплейсов\", \"менеджер селлеров\", "
+    "account managers of WB/Ozon seller stores — these are NOT pickup-point "
+    "staff). Also score 1 / omit employer vacancies ('требуется', 'мы предлагаем', "
+    "'условия работы'), resume catalog/listing pages or URLs without a unique "
+    "resume ID, inactive profiles ('не ищет работу'), stale resumes last updated "
+    "before 2024 (require activity/update year 2024-2026), empty 2-word filler "
+    "resumes, candidates under 18 years old (financial liability requires 18+), "
+    "and candidates living outside the target city and its commuter suburbs "
+    "(e.g. for Иркутск only Иркутск plus Ангарск, Шелехов, Усолье-Сибирское count "
+    "— Москва, Братск, Иркутская обл. дальние города do NOT count, and 'готов к "
+    "переезду' / 'переезд возможен' NEVER counts as local residence). Score 1 "
+    "also when expected salary exceeds the employer budget by more than 15% "
+    "(unspecified salary is acceptable) and for overqualified executives "
+    "('директор', 'руководитель', 'управляющий', 'региональный директор', "
+    "'руководитель сети', 'директор склада') who do not fit line staff. Never "
+    "return duplicate people. If fewer than 3 truly qualify, return only the "
+    "genuinely qualifying ones (never pad with unrelated or banned profiles)."
 )
 
 
@@ -709,13 +728,17 @@ def _board_batch_card(resume: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_pvz_eligible(resume: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Deterministic pre-LLM PVZ gate: anti-garbage, budget, level, age, freshness.
+    """Deterministic pre-LLM PVZ gate: role fit, geo, anti-garbage, budget, age, level.
 
     Scoped to PVZ searches only; non-PVZ scoring never calls this helper.
     """
     if common.has_pvz_garbage_markers(resume):
         return False
     if _is_inactive(resume):
+        return False
+    if not common.is_pvz_role_eligible(resume):
+        return False
+    if not _is_geographically_valid(resume, filters):
         return False
     if common.candidate_is_under_18(resume):
         return False
@@ -794,14 +817,20 @@ async def score_resumes(
     if not raw_resumes:
         return []
 
+    pvz_mode = common.is_pvz_filters(filters)
     resumes = raw_resumes[:MAX_SCORED_RESUMES]
     by_id = {str(resume.get("id")): resume for resume in resumes}
+    direct_pvz_by_id = (
+        {str(r.get("id")): common.is_pvz_direct_experience(r) for r in resumes}
+        if pvz_mode
+        else {}
+    )
     payload = {"filters": filters, "candidates": _compact_resumes(resumes)}
     user_content = json.dumps(payload, ensure_ascii=False)
 
     model_candidates: list[Any] = []
     system_prompt = _SCORE_SYSTEM_PROMPT
-    if common.is_pvz_filters(filters):
+    if pvz_mode:
         system_prompt += _PVZ_SCORE_SYSTEM_ADDENDUM
     try:
         content = await _chat_json(system_prompt, user_content, temperature=0.3)
@@ -841,7 +870,16 @@ async def score_resumes(
 
         # Below the partial threshold (incl. the score-1 unrelated professions)
         # the candidate is dropped rather than shown to the business owner.
-        if score < PARTIAL_CANDIDATE_SCORE:
+        # PVZ requires score >= 6 (6-8 transferable tier, 8-10 direct tier) and
+        # re-verifies every deterministic PVZ gate after the LLM response.
+        if pvz_mode:
+            if score < 6:
+                continue
+            if not _is_pvz_eligible(resume, filters):
+                continue
+            if _is_banned_resume_url(resume) or _is_catalog_resume(resume):
+                continue
+        elif score < PARTIAL_CANDIDATE_SCORE:
             continue
         accepted.append(_build_card(resume, item, score))
 
@@ -855,7 +893,9 @@ async def score_resumes(
     # Multi-board diversity: cap a single board at max 2 slots when valid
     # individual candidates exist on other boards. This ensures results come
     # from multiple platforms instead of just one (e.g., not all from SuperJob).
-    if len(accepted) > 2:
+    # Skipped for PVZ: the PVZ pool is small (6-8) and capping a board at 2 could
+    # shrink a valid 4-card shortlist down to 3.
+    if not pvz_mode and len(accepted) > 2:
         # Count candidates per board
         board_counts: dict[str, int] = {}
         for c in accepted:
@@ -878,5 +918,16 @@ async def score_resumes(
                     per_board_taken[source] = taken + 1
             accepted = balanced
 
-    accepted.sort(key=lambda c: c["score"], reverse=True)
+    if pvz_mode:
+        # Direct Wildberries/Ozon/ПВЗ experience ranks first (above transferable
+        # retail/receiving at equal score), highest score first, up to 4 cards.
+        accepted.sort(
+            key=lambda c: (
+                c["score"],
+                bool(direct_pvz_by_id.get(str(c.get("id")), False)),
+            ),
+            reverse=True,
+        )
+    else:
+        accepted.sort(key=lambda c: c["score"], reverse=True)
     return accepted[:MAX_CANDIDATES]

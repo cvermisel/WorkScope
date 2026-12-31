@@ -168,7 +168,7 @@ class TestPvzQueryExpansion(unittest.TestCase):
     @staticmethod
     def _expected_plain(city: str) -> list[str]:
         return [
-            f"резюме Wildberries Ozon {city} hh",
+            f"резюме оператор продавец {city} hh",
             f"резюме пункт выдачи {city} авито",
             f"резюме Wildberries Ozon {city} superjob",
             f"резюме продавец администратор {city} городработ",
@@ -719,7 +719,12 @@ class TestResolveProfilesIntegration(unittest.TestCase):
 
 class TestMirrorParityAndScope(unittest.TestCase):
     def test_root_and_parsers_copies_byte_identical(self):
-        for name in ("search_api_parser.py", "hh_parser.py", "aggregator.py"):
+        for name in (
+            "search_api_parser.py",
+            "hh_parser.py",
+            "aggregator.py",
+            "llm_service.py",
+        ):
             with self.subTest(name=name):
                 root_bytes = (Path(ROOT) / name).read_bytes()
                 pkg_bytes = (Path(ROOT) / "parsers" / name).read_bytes()
@@ -1558,6 +1563,701 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
             self.assertEqual(params["text.logic"], "any")
             self.assertEqual(params["area"], 64)
             self.assertEqual(params["order_by"], "publication_time")
+
+
+class TestPvzStrictRoleFit(unittest.TestCase):
+    """Pre-LLM and LLM gates: direct PVZ + transferable ONLY, strict quality bans."""
+
+    @staticmethod
+    def _person_item(
+        idx: int,
+        title: str,
+        about: str,
+        skills=None,
+        city: str = "Иркутск",
+        salary=48000,
+        name=None,
+    ):
+        return _pvz_item(
+            id=f"cand_{idx:03d}_pvz",
+            name=name or f"Кандидатов{idx} Имя{idx}",
+            title=title,
+            about=about,
+            skills=list(skills) if skills is not None else ["Работа с клиентами"],
+            city=city,
+            salary=salary,
+            age=30,
+            experience_years=2,
+            resume_url=f"https://hh.ru/resume/{9000000000000000 + idx}",
+            source="HH.ru",
+        )
+
+    def test_allowed_direct_and_transferable_roles_pass_and_reach_llm(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        positives = [
+            self._person_item(
+                1,
+                "Оператор ПВЗ",
+                "г. Иркутск. Работа в пункте выдачи заказов, приём и выдача заказов клиентам. Обновлено 12.05.2025",
+                skills=["Выдача заказов"],
+            ),
+            self._person_item(
+                2,
+                "Продавец-кассир",
+                "г. Иркутск. Работа в супермаркете на кассе, обслуживание покупателей, касса и инкассация. Обновлено 10.03.2025",
+                skills=["Кассовый аппарат", "Работа с деньгами"],
+            ),
+            self._person_item(
+                3,
+                "Кладовщик",
+                "г. Шелехов. Приёмка товара на склад, размещение и учёт ТМЦ, складской учёт. Обновлено 01.06.2026",
+                skills=["Приёмка товара", "Складской учёт"],
+                city="Шелехов",
+            ),
+            self._person_item(
+                4,
+                "Менеджер по работе с клиентами",
+                "г. Иркутск. Обработка клиентских заявок и консультирование покупателей в офисе. Обновлено 2025",
+                skills=["Работа с клиентами", "CRM"],
+            ),
+            # Body mentions drivers/couriers as counterparties — must NOT reject.
+            self._person_item(
+                5,
+                "Продавец",
+                "г. Иркутск. Приёмка товара от водителей поставщиков, разгрузка фуры, выкладка на витрину. Обновлено 2025",
+                skills=["Приёмка товара"],
+            ),
+            self._person_item(
+                6,
+                "Оператор выдачи заказов",
+                "г. Усолье-Сибирское. Пункт выдачи заказов Wildberries, работа с кассой. Обновлено 2026",
+                skills=["Wildberries"],
+                city="Усолье-Сибирское",
+            ),
+        ]
+        # Verify transferable items really lack direct PVZ mention (except 1 & 6).
+        self.assertFalse(common.is_pvz_direct_experience(positives[1]))
+        self.assertFalse(common.is_pvz_direct_experience(positives[2]))
+        self.assertFalse(common.is_pvz_direct_experience(positives[3]))
+        self.assertTrue(common.is_pvz_direct_experience(positives[0]))
+        self.assertTrue(common.is_pvz_direct_experience(positives[5]))
+
+        for item in positives:
+            with self.subTest(title=item["title"]):
+                self.assertTrue(common.is_pvz_role_eligible(item))
+                self.assertTrue(aggregator._passes_pvz_strict(item, filters))
+                self.assertTrue(llm_service._is_pvz_eligible(item, filters))
+
+        captured = {}
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            captured["system"] = system_prompt
+            captured["user"] = user_content
+            payload = json.loads(user_content)
+            captured["llm_ids"] = [c["id"] for c in payload["candidates"]]
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "id": c["id"],
+                            "score": 7 if c["title"] != "Оператор ПВЗ" else 9,
+                            "experience": "опыт",
+                            "pros": [],
+                            "risks": [],
+                            "question": "",
+                        }
+                        for c in payload["candidates"]
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        orig_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            out = asyncio.run(
+                llm_service.score_resumes(filters, [dict(p) for p in positives])
+            )
+        finally:
+            llm_service._chat_json = orig_chat
+
+        good_ids = {p["id"] for p in positives}
+        self.assertEqual(set(captured["llm_ids"]), good_ids)
+        # 6 eligible people -> strict Top 4 cards, all valid, direct ranked well.
+        self.assertEqual(len(out), 4)
+        self.assertTrue({c["id"] for c in out} <= good_ids)
+        self.assertTrue(all(c["score"] >= 6 for c in out))
+        # Updated PVZ rubric advertises the 8-10 direct / 6-8 transferable bands.
+        for token in ("8-10", "6-8", "менеджер маркетплейсов", "кладовщик", "приёмка"):
+            self.assertIn(token, captured["system"])
+
+    def _all_bad_cases(self):
+        cases = [
+            # Unrelated professions — role gate itself must reject them.
+            (
+                "driver_mentions_wb_ozon",
+                self._person_item(
+                    101, "Водитель",
+                    "г. Иркутск. Водитель категории B, возил заказы Wildberries и Ozon. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "driver_in_snippet_head",
+                self._person_item(
+                    102, "Иван Козлов",
+                    "Водитель, стаж 10 лет, г. Иркутск. Доставка заказов Ozon. Обновлено 2025",
+                    name="Иван Козлов",
+                ),
+                True,
+            ),
+            (
+                "driver_expeditor_to_pvzs",
+                self._person_item(
+                    103, "Водитель-экспедитор",
+                    "г. Иркутск. Развоз товара по ПВЗ Wildberries, приём товара в пункте выдачи. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "courier_door_to_door",
+                self._person_item(
+                    104, "Курьер",
+                    "г. Иркутск. Доставка заказов Ozon и Wildberries к двери клиента на авто. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "cook",
+                self._person_item(
+                    105, "Повар",
+                    "г. Иркутск. Повар горячего цеха, работа с заказами продуктов Ozon. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "builder",
+                self._person_item(
+                    106, "Строитель-отделочник",
+                    "г. Иркутск. Ремонт помещений ПВЗ Wildberries, штукатурка. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "it_developer",
+                self._person_item(
+                    107, "Программист Python",
+                    "г. Иркутск. Разработка интеграций с API Wildberries и Ozon. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "marketplace_account_manager",
+                self._person_item(
+                    108, "Менеджер маркетплейсов",
+                    "г. Иркутск. Ведение магазинов селлеров на Wildberries и Ozon, реклама. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "marketplace_manager_generic_title",
+                self._person_item(
+                    109, "Менеджер",
+                    "Менеджер маркетплейсов, г. Иркутск, кабинеты Wildberries и Ozon. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "b2b_wholesale_sales",
+                self._person_item(
+                    110, "Менеджер по продажам B2B",
+                    "г. Иркутск. Оптовые продажи, отгрузка товаров на склады Wildberries. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "call_center_operator",
+                self._person_item(
+                    111, "Оператор колл-центра",
+                    "г. Иркутск. Приём звонков клиентов Ozon. Обновлено 2025",
+                ),
+                True,
+            ),
+            (
+                "cnc_operator",
+                self._person_item(
+                    112, "Оператор станка ЧПУ",
+                    "г. Иркутск. Обработка деталей. Обновлено 2025",
+                ),
+                True,
+            ),
+            # Non-role strict quality bans (role fit may or may not hold).
+            (
+                "vacancy_text_and_url",
+                _pvz_item(
+                    id="bad_vac",
+                    name="Вакансия ПВЗ",
+                    title="Требуется оператор ПВЗ",
+                    about="Требуется сотрудник в ПВЗ Ozon, мы предлагаем оклад",
+                    resume_url="https://hh.ru/vacancy/12345678",
+                ),
+                False,
+            ),
+            (
+                "catalog_listing",
+                _pvz_item(
+                    id="bad_cat",
+                    name="Каталог резюме",
+                    title="База резюме ПВЗ",
+                    about="Найдено резюме операторов ПВЗ Wildberries",
+                    resume_url="https://hh.ru/resumes/22222222",
+                ),
+                False,
+            ),
+            (
+                "inactive_not_looking",
+                self._person_item(
+                    113, "Оператор ПВЗ",
+                    "г. Иркутск. Опыт в ПВЗ Wildberries 3 года, не\u00a0ищет\u00a0работу. Обновлено 2025",
+                ),
+                False,
+            ),
+            (
+                "stale_2023",
+                self._person_item(
+                    114, "Оператор ПВЗ",
+                    "г. Иркутск. Опыт работы в ПВЗ Ozon 3 года. Обновлено 20.12.2023",
+                ),
+                False,
+            ),
+            (
+                "stale_2022_field",
+                _pvz_item(
+                    id="bad_stale_field",
+                    name="Старый Резюме",
+                    last_active_year=2022,
+                    about="г. Иркутск. Пункт выдачи Wildberries, выдача заказов.",
+                ),
+                False,
+            ),
+            (
+                "empty_title_echo_filler",
+                _pvz_item(
+                    id="bad_filler",
+                    name="Пустой Профиль",
+                    title="Продавец-кассир",
+                    about="Продавец-кассир",
+                    salary=None,
+                    experience_years=None,
+                    skills=[],
+                ),
+                False,
+            ),
+            (
+                "under_18_age_field",
+                self._person_item(
+                    115, "Оператор ПВЗ",
+                    "г. Иркутск. Помогал в ПВЗ Wildberries. Обновлено 2025",
+                ) | {"age": 17},
+                False,
+            ),
+            (
+                "under_18_birth_year",
+                self._person_item(
+                    116, "Оператор ПВЗ",
+                    "г. Иркутск, 2012 г. р. Хочу работать в ПВЗ Wildberries. Обновлено 2025",
+                ) | {"age": None},
+                False,
+            ),
+            (
+                "distant_city_moscow",
+                self._person_item(
+                    117, "Оператор ПВЗ",
+                    "г. Москва. Опыт работы в ПВЗ Wildberries 3 года, выдача заказов. Обновлено 2025",
+                    city="Москва",
+                ),
+                False,
+            ),
+            (
+                "distant_with_stamped_target_city_and_relocation",
+                self._person_item(
+                    118, "Оператор ПВЗ",
+                    "Москва, готов к переезду в Иркутск. ПВЗ Ozon, выдача заказов. Обновлено 2025",
+                    city="Иркутск",
+                ),
+                False,
+            ),
+        ]
+        return cases
+
+    def test_unrelated_stale_inactive_geo_age_bans_rejected_everywhere(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        for label, item, expect_role_false in self._all_bad_cases():
+            if expect_role_false:
+                with self.subTest(case=label, layer="role_eligible"):
+                    self.assertFalse(common.is_pvz_role_eligible(item))
+            with self.subTest(case=label, layer="aggregator_strict"):
+                self.assertFalse(aggregator._passes_pvz_strict(item, filters))
+            with self.subTest(case=label, layer="llm_eligible"):
+                self.assertFalse(llm_service._is_pvz_eligible(item, filters))
+
+    def test_score_resumes_never_sends_bans_to_llm_and_ignores_llm_smuggling(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        good = [
+            self._person_item(
+                1, "Оператор ПВЗ",
+                "г. Иркутск. Пункт выдачи Ozon, выдача заказов клиентам, приёмка. Обновлено 2025",
+            ),
+            self._person_item(
+                2, "Продавец-кассир",
+                "г. Иркутск. Кассир в супермаркете, касса, учёт товара. Обновлено 2025",
+                skills=["Касса"],
+            ),
+            self._person_item(
+                3, "Кладовщик",
+                "г. Ангарск. Приёмка товара на склад и размещение. Обновлено 2025",
+                skills=["Склад"],
+                city="Ангарск",
+            ),
+            self._person_item(
+                4, "Администратор",
+                "г. Иркутск. Администратор торгового зала, касса и клиенты. Обновлено 2025",
+                skills=["Касса"],
+            ),
+            self._person_item(
+                5, "Оператор ПВЗ",
+                "г. Шелехов. Выдача заказов Wildberries в пункте выдачи. Обновлено 2026",
+            ),
+        ]
+        bad = [item for _label, item, _rf in self._all_bad_cases()]
+        all_items = good + bad
+        good_ids = {c["id"] for c in good}
+        bad_ids = {c["id"] for c in bad}
+        self.assertEqual(len(bad_ids), len(bad))  # fixtures have unique ids
+
+        captured = {}
+
+        async def malicious_chat_json(system_prompt, user_content, temperature=0.3):
+            # Pretend the LLM tries to return EVERY banned item with score 10.
+            payload = json.loads(user_content)
+            captured["user"] = user_content
+            captured["llm_ids"] = [c["id"] for c in payload["candidates"]]
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "id": c["id"],
+                            "score": 10,
+                            "experience": "пытается пройти",
+                            "pros": ["опыт"],
+                            "risks": [],
+                            "question": "Когда выйти?",
+                        }
+                        for c in all_items
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        orig_chat = llm_service._chat_json
+        llm_service._chat_json = malicious_chat_json
+        try:
+            out = asyncio.run(
+                llm_service.score_resumes(filters, [dict(c) for c in all_items])
+            )
+        finally:
+            llm_service._chat_json = orig_chat
+
+        # 1. Not a single banned resume reached the LLM prompt or candidate list.
+        self.assertTrue(good_ids <= set(captured["llm_ids"]))
+        for bid in bad_ids:
+            self.assertNotIn(bid, captured["llm_ids"])
+            self.assertNotIn(f'"{bid}"', captured["user"])
+        # 2. Even though fake LLM emitted all banned ids at score 10, none appear.
+        self.assertTrue(out)
+        self.assertLessEqual(len(out), 4)
+        self.assertTrue({c["id"] for c in out} <= good_ids)
+        self.assertFalse({c["id"] for c in out} & bad_ids)
+        self.assertTrue(all(c["score"] >= 6 for c in out))
+
+        # 3. PVZ post-LLM floor is 6: a score of 5 never survives for PVZ.
+        async def low_score_chat(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            return json.dumps(
+                {
+                    "candidates": [
+                        {"id": c["id"], "score": 5, "experience": "слабо", "pros": [], "risks": [], "question": ""}
+                        for c in payload["candidates"]
+                    ]
+                }
+            )
+
+        llm_service._chat_json = low_score_chat
+        try:
+            low_out = asyncio.run(
+                llm_service.score_resumes(filters, [dict(c) for c in good])
+            )
+        finally:
+            llm_service._chat_json = orig_chat
+        self.assertEqual(low_out, [])
+
+    def test_pvz_four_cards_from_one_board_and_direct_ranked_first(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        direct = [
+            self._person_item(
+                11, "Оператор ПВЗ",
+                "г. Иркутск. ПВЗ Wildberries, выдача заказов, приёмка. Обновлено 2025",
+            ),
+            self._person_item(
+                12, "Сотрудник ПВЗ Ozon",
+                "г. Иркутск. Пункт выдачи Ozon, учёт заказов. Обновлено 2025",
+            ),
+        ]
+        transferable = [
+            self._person_item(
+                13, "Продавец-кассир",
+                "г. Иркутск. Кассир в магазине, касса, приёмка товара. Обновлено 2025",
+                skills=["Касса"],
+            ),
+            self._person_item(
+                14, "Кладовщик",
+                "г. Иркутск. Приёмка товара на складе, учёт остатков. Обновлено 2025",
+                skills=["Склад"],
+            ),
+        ]
+        items = transferable + direct  # all share source="HH.ru"
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            # LLM puts transferable first at the same score 8; direct PVZ should
+            # still rank ahead on the tie, and one-board cap must not cut 4 -> 2.
+            return json.dumps(
+                {
+                    "candidates": [
+                        {"id": c["id"], "score": 8, "experience": "опыт", "pros": [], "risks": [], "question": ""}
+                        for c in payload["candidates"]
+                    ]
+                }
+            )
+
+        orig_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            out = asyncio.run(llm_service.score_resumes(filters, [dict(i) for i in items]))
+        finally:
+            llm_service._chat_json = orig_chat
+
+        self.assertEqual(len(out), 4)  # not capped at 2 per board
+        self.assertTrue(all(c["source"] == "HH.ru" for c in out))
+        direct_ids = {c["id"] for c in direct}
+        self.assertEqual({c["id"] for c in out[:2]}, direct_ids)
+
+
+class TestPvzHhFallbackPool(unittest.TestCase):
+    """Serper-first PVZ pool with HH-fallback top-up to 6-8 candidates."""
+
+    @staticmethod
+    def _pool_item(
+        idx: int,
+        title: str = "Оператор ПВЗ",
+        about: str = "г. Иркутск. Пункт выдачи Ozon, выдача заказов клиентам, касса",
+        source: str = "HH.ru",
+        name=None,
+        salary: int = 45000,
+        **extra,
+    ):
+        if source == "HH.ru":
+            url = f"https://hh.ru/resume/{7000000000000000 + idx}"
+        elif source == "Авито":
+            url = f"https://www.avito.ru/irkutsk/rezume/kandidat_{7100000000 + idx}"
+        else:
+            url = f"https://irkutsk.superjob.ru/resume/kandidat-{7200000000 + idx}.html"
+        item = {
+            "id": f"pool-{idx}-{url[-6:]}",
+            "name": name or f"Фамилия{idx} Имя",
+            "title": title,
+            "city": "Иркутск",
+            "salary": salary,
+            "age": 29,
+            "experience_years": 2,
+            "skills": ["Выдача заказов"],
+            "about": about,
+            "resume_url": url,
+            "source": source,
+        }
+        item.update(extra)
+        return item
+
+    def _run_collect(self, filters, serper_fn, hh_fn, patch_pkg=False):
+        orig_serper = search_api_parser.search_resumes
+        orig_hh = hh_parser.search_resumes
+        orig_pkg_serper = aggregator.search_api_parser.search_resumes
+        orig_pkg_hh = aggregator.hh_parser.search_resumes
+        trace = diagnostics.DiagnosticTrace(filters=filters)
+        token = diagnostics.set_trace(trace)
+
+        search_api_parser.search_resumes = serper_fn
+        hh_parser.search_resumes = hh_fn
+        if patch_pkg:
+            aggregator.search_api_parser.search_resumes = serper_fn
+            aggregator.hh_parser.search_resumes = hh_fn
+        try:
+            out, sources = asyncio.run(aggregator.collect_resumes(filters))
+        finally:
+            search_api_parser.search_resumes = orig_serper
+            hh_parser.search_resumes = orig_hh
+            aggregator.search_api_parser.search_resumes = orig_pkg_serper
+            aggregator.hh_parser.search_resumes = orig_pkg_hh
+            diagnostics.reset_trace(token)
+        return out, sources, trace
+
+    def test_hh_fallback_tops_up_small_serper_to_6_8_distinct_pool(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        calls = {"serper": 0, "hh": 0}
+
+        serper_items = [
+            self._pool_item(1, title="Оператор ПВЗ", source="Авито", name="Сергеев Иван"),
+            self._pool_item(2, title="Продавец-кассир", source="Авито", name="Орлова Мария"),
+        ]
+        # Cross-board duplicate of Serper person #1 (same name + city + age/salary).
+        dup_of_serper_1 = self._pool_item(
+            50, title="Оператор ПВЗ", source="HH.ru",
+            name="Сергеев Иван", salary=45000, age=29,
+        )
+        hh_items = (
+            [dup_of_serper_1]
+            + [self._pool_item(100 + i, source="HH.ru") for i in range(10)]
+            # Junk in HH output must not consume pool slots:
+            + [
+                self._pool_item(
+                    200, title="Водитель",
+                    about="г. Иркутск. Водитель на авто, доставка Wildberries",
+                    source="HH.ru",
+                ),
+                self._pool_item(
+                    201, title="Оператор ПВЗ",
+                    about="г. Иркутск. ПВЗ Ozon, не ищет работу",
+                    source="HH.ru",
+                ),
+                self._pool_item(
+                    202, title="Менеджер маркетплейсов",
+                    about="Ведение магазинов WB и Ozon, г. Иркутск",
+                    source="HH.ru",
+                ),
+            ]
+        )
+
+        async def fake_serper(f, limit):
+            calls["serper"] += 1
+            return [dict(x) for x in serper_items]
+
+        async def fake_hh(f, limit):
+            calls["hh"] += 1
+            return [dict(x) for x in hh_items]
+
+        out, sources, trace = self._run_collect(filters, fake_serper, fake_hh)
+
+        self.assertEqual(calls["serper"], 1)
+        self.assertEqual(calls["hh"], 1)
+        self.assertGreaterEqual(len(out), 6)
+        self.assertLessEqual(len(out), 8)
+        self.assertEqual(len(out), 8)  # enough valid HH resumes to fill target 8
+        # Serper items stay first and HH-fallback fills the rest.
+        self.assertEqual(out[0]["resume_url"], serper_items[0]["resume_url"])
+        self.assertEqual(out[1]["resume_url"], serper_items[1]["resume_url"])
+        # Cross-board duplicate person, unrelated and inactive items excluded.
+        urls = [c["resume_url"] for c in out]
+        self.assertEqual(len(urls), len(set(urls)))
+        self.assertNotIn(dup_of_serper_1["resume_url"], urls)
+        self.assertFalse(any(c["title"] == "Водитель" for c in out))
+        self.assertFalse(any("не ищет работу" in c["about"] for c in out))
+        # Trace reflects Serper vs HH-fallback contributions and renders badge.
+        self.assertEqual(trace.serper_kept, 2)
+        self.assertEqual(trace.hh_kept, 6)
+        self.assertIn("HH-fallback", trace.render())
+        self.assertIn("Авито", sources)
+        self.assertIn("HH.ru", sources)
+
+        # Every pooled resume reaches the LLM once enriched/stub-screened OK:
+        # pool items are clean individual URLs and pass strict gates directly.
+        for item in out:
+            self.assertTrue(common.is_pvz_role_eligible(item))
+
+    def test_package_level_monkeypatch_also_supported(self):
+        calls = {"serper": 0, "hh": 0}
+
+        async def fake_serper(f, limit):
+            calls["serper"] += 1
+            return [self._pool_item(1, source="Авито")]
+
+        async def fake_hh(f, limit):
+            calls["hh"] += 1
+            return [self._pool_item(100 + i) for i in range(8)]
+
+        out, _sources, trace = self._run_collect(
+            dict(PVZ_TEST_FILTERS), fake_serper, fake_hh, patch_pkg=True
+        )
+        self.assertEqual(calls, {"serper": 1, "hh": 1})
+        self.assertGreaterEqual(len(out), 6)
+        self.assertLessEqual(len(out), 8)
+        self.assertEqual(trace.hh_kept, len(out) - 1)
+
+    def test_serper_7_or_more_skips_hh_and_pool_stays_within_8(self):
+        filters = dict(PVZ_TEST_FILTERS)
+
+        def run_with_serper_count(n):
+            calls = {"serper": 0, "hh": 0}
+
+            async def fake_serper(f, limit):
+                calls["serper"] += 1
+                return [self._pool_item(i, source="Авито") for i in range(n)]
+
+            async def fake_hh(f, limit):
+                calls["hh"] += 1
+                return [self._pool_item(1000 + i) for i in range(10)]
+
+            out, _sources, trace = self._run_collect(filters, fake_serper, fake_hh)
+            return out, calls, trace
+
+        out7, calls7, trace7 = run_with_serper_count(7)
+        self.assertEqual(calls7["hh"], 0)
+        self.assertEqual(len(out7), 7)
+        self.assertEqual(trace7.hh_kept, 0)
+
+        out10, calls10, _trace10 = run_with_serper_count(10)
+        self.assertEqual(calls10["hh"], 0)
+        self.assertEqual(len(out10), 8)  # capped at pool target 8
+
+    def test_non_pvz_collect_resumes_keeps_concurrent_gather_behavior(self):
+        filters = {"city": "Иркутск", "keywords": ["Сварщик"]}
+        calls = {"a": 0, "b": 0}
+
+        async def fake_a(f, limit):
+            calls["a"] += 1
+            return [
+                {"id": f"a{i}", "title": "Сварщик", "resume_url": f"https://hh.ru/resume/{111100000 + i}", "source": "HH.ru"}
+                for i in range(3)
+            ]
+
+        async def fake_b(f, limit):
+            calls["b"] += 1
+            return [
+                {"id": f"b{i}", "title": "Сварщик", "resume_url": f"https://hh.ru/resume/{222200000 + i}", "source": "HH.ru"}
+                for i in range(4)
+            ]
+
+        orig_sources = aggregator._SOURCES
+        aggregator._SOURCES = [("search_api", fake_a), ("hh", fake_b)]
+        try:
+            out, sources = asyncio.run(aggregator.collect_resumes(filters, limit=5))
+        finally:
+            aggregator._SOURCES = orig_sources
+
+        # Non-PVZ still runs BOTH sources concurrently and merges in priority
+        # order up to `limit` (HH is NOT skipped based on Serper count).
+        self.assertEqual(calls, {"a": 1, "b": 1})
+        self.assertEqual(len(out), 5)
+        self.assertEqual([c["id"] for c in out], ["a0", "a1", "a2", "b0", "b1"])
 
 
 if __name__ == "__main__":
