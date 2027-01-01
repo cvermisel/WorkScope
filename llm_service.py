@@ -250,6 +250,7 @@ _PVZ_SCORE_SYSTEM_ADDENDUM = (
     "(6-8/10 tier — give solid transferable candidates 6, 7 or 8, NEVER 5 and "
     "never cap them at 5-6 for a non-exact title). From the 6-8 pool select the "
     "3-4 strongest candidates (up to 4 cards total, never more than 4). "
+    "For PVZ/marketplace roles (оператор ПВЗ, менеджер ПВЗ, пункт выдачи), prioritize candidates aged 18–35 with direct Wildberries/Ozon/order-pickup experience and rate generic retail cashiers aged 50+ without marketplace experience at 3–4/10. "
     "STRICT REJECTION — SCORE 1 AND NEVER OUTPUT (even if the snippet mentions "
     "Wildberries, Ozon or маркетплейс): unrelated professions such as водитель "
     "(drivers), курьер without pickup-point desk work (delivery couriers), повар "
