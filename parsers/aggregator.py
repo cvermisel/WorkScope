@@ -68,18 +68,12 @@ MIN_INDIVIDUAL_FOR_BATCH_EXCLUSION = 3
 # Score given to a verified board listing kept as a fallback when a board blocks
 # HTML scraping (e.g. Avito) and only the filtered city+role listing URL exists.
 BOARD_BATCH_SCORE = 6
-# When HTML enrichment fails (403/timeout — Render's US IP is blocked by HH),
-# the candidate's Google title + snippet is all that is left. For HH.ru such a
-# stub must still carry at least this many characters of real, whitespace-
-# normalised candidate detail before it may be shown; thinner stubs are dropped
-# rather than exposed as a blind link.
+# When HTML enrichment fails (403/timeout), a non-PVZ stub must still carry this
+# many chars of real detail before it may be shown as a blind link.
 MIN_ENRICHED_CHARS = 80
-# Avito, SuperJob, Rabota.ru and Zarplata.ru aggressively block direct HTML
-# scraping from Render's US IP ("профиль недоступен"), so a failed fetch there
-# says nothing about the candidate's quality. Their genuine Google resume snippets
-# are preserved with a much lower bar — at least this many characters — so these
-# boards never silently drop their whole yield while HH.ru profiles enrich fine.
-BLOCKED_BOARD_MIN_SNIPPET_CHARS = 35
+# Avito/SuperJob/Rabota/Zarplata block direct scraping from cloud IPs; keep
+# minimal title+url snippets and let llm_service.py do the authoritative scoring.
+BLOCKED_BOARD_MIN_SNIPPET_CHARS = 10
 # Root domains of the boards known to block direct HTML fetching from cloud IPs.
 _BLOCKED_BOARD_ROOTS = (
     "avito.ru",
@@ -334,31 +328,16 @@ def _snippet_has_stale_year(text: Any) -> bool:
     return False
 
 
-# Minimum snippet length for a PVZ-role stub that explicitly mentions PVZ/WB/Ozon
-# in its snippet/body (relaxed bar so snippet-only PVZ evidence is not dropped).
-MIN_PVZ_SNIPPET_CHARS = 20
+# Minimum snippet length for a PVZ-role stub when enrichment failed.
+MIN_PVZ_SNIPPET_CHARS = 10
 
 
 def _stub_survives_failed_enrichment(
     item: dict[str, Any], filters: Optional[dict[str, Any]] = None
 ) -> bool:
-    """Decide whether a snippet-only stub may reach the LLM after a failed fetch.
-
-    * listing/category URLs are still dropped (never a blind listing link);
-    * inactive candidates ("не ищет работу") are dropped everywhere;
-    * for PVZ roles ONLY, title-only matching is relaxed: a candidate whose
-      snippet/body mentions ПВЗ / Wildberries / Ozon / Яндекс Маркет etc. is kept
-      with ``MIN_PVZ_SNIPPET_CHARS`` characters even if its title is
-      "Продавец-кассир", "Администратор" or "Менеджер по работе с клиентами";
-    * for boards that block direct HTML (including Avito/GorodRabot/SuperJob)
-      the Google title + snippet is preserved whenever it carries at least
-      ``BLOCKED_BOARD_MIN_SNIPPET_CHARS`` characters and passes the relevant
-      freshness checks — these candidates would otherwise vanish because their
-      pages cannot be fetched from a cloud IP;
-    * every other non-PVZ case keeps the stricter ``MIN_ENRICHED_CHARS`` bar.
-    """
+    """Decide whether a snippet-only stub may reach the LLM after a failed fetch."""
     url = str(item.get("resume_url") or "")
-    if is_listing_url(url):
+    if is_listing_url(url) or is_banned_listing_or_vacancy_url(url):
         return False
     text = _normalise_activity_text(
         " ".join(str(item.get(field) or "") for field in ("title", "about"))
@@ -366,20 +345,15 @@ def _stub_survives_failed_enrichment(
     if _INACTIVE_MARKER in text:
         return False
     is_pvz = filters is not None and common.is_pvz_filters(filters)
-    if not is_pvz and _snippet_has_stale_year(text):
-        return False
-    if filters is not None and common.is_pvz_filters(filters):
-        if not _passes_pvz_strict(item, filters):
-            return False
-        if common.is_pvz_profile_match(item.get("title"), item.get("about")):
-            return _candidate_detail_chars(item) >= MIN_PVZ_SNIPPET_CHARS
+    # Blocked boards (avito/superjob/rabota/zarplata): keep minimal title+url stubs;
+    # llm_service.py is the single authoritative role/age/fit evaluator.
     if _is_blocked_board_url(url):
-        if _candidate_detail_chars(item) < BLOCKED_BOARD_MIN_SNIPPET_CHARS:
-            return False
-        return True
-    if _candidate_detail_chars(item) < MIN_ENRICHED_CHARS:
+        return _candidate_detail_chars(item) >= BLOCKED_BOARD_MIN_SNIPPET_CHARS
+    if is_pvz:
+        return _candidate_detail_chars(item) >= MIN_PVZ_SNIPPET_CHARS
+    if _snippet_has_stale_year(text):
         return False
-    return True
+    return _candidate_detail_chars(item) >= MIN_ENRICHED_CHARS
 
 
 _RELOCATION_RE = re.compile(
@@ -933,13 +907,7 @@ async def resolve_profiles(
             return True
         if common.has_pvz_garbage_markers(item) or _is_inactive(item.get("title"), item.get("about")):
             return False
-        if common.has_pvz_unrelated_role(item):
-            return False
-        if common.candidate_is_under_18(item) or not common.pvz_salary_within_budget(item, filters):
-            return False
-        if common.is_pvz_stale(item) or llm_service.is_overqualified(item):
-            return False
-        return True
+        return _is_geographically_valid(item, filters)
 
     targets = [
         item
@@ -1203,10 +1171,9 @@ def _pick_pvz_parser_fn(
 
 
 def _is_pvz_pool_item_ok(item: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Cheap pre-pool PVZ screen (URL, garbage, city, role fit) before dedup cap.
+    """Cheap pre-pool PVZ screen: obvious URL/category/inactive/geo only.
 
-    Full strict screening (budget, age, freshness, filler, level, full-page text)
-    still runs after enrichment in ``resolve_profiles`` and in ``llm_service``.
+    Role/age/budget/freshness/level fit is decided once by llm_service.py.
     """
     if not isinstance(item, dict):
         return False
@@ -1221,9 +1188,7 @@ def _is_pvz_pool_item_ok(item: dict[str, Any], filters: dict[str, Any]) -> bool:
         item.get("title"), item.get("about")
     ):
         return False
-    if not _is_geographically_valid(item, filters):
-        return False
-    return common.is_pvz_role_eligible(item)
+    return _is_geographically_valid(item, filters)
 
 
 async def _collect_pvz_pool(
