@@ -5,6 +5,7 @@ subscription / referral screens. All user-facing strings are in Russian while
 code, comments, logs and identifiers stay in English.
 """
 
+import asyncio
 import logging
 import re
 from html import escape
@@ -21,6 +22,7 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 
 import db
@@ -39,7 +41,7 @@ from config import (
 )
 from parsers import aggregator
 from parsers.common import source_badge
-from payments import platega
+from payments import paycore_client
 
 logger = logging.getLogger(__name__)
 
@@ -156,35 +158,14 @@ def paywall_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def payment_keyboard(redirect_url: str, order_id: str) -> InlineKeyboardMarkup:
-    """Payment link + idempotent status-check button."""
+def payment_support_keyboard() -> InlineKeyboardMarkup:
+    """Offer direct support when PayCore cannot create an invoice."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🔗 Перейти к оплате ({SUBSCRIPTION_PRICE_RUB} ₽)",
-                    url=redirect_url,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔄 Проверить оплату",
-                    callback_data=f"check_payment:{order_id}",
-                )
-            ],
-            [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
-        ]
-    )
-
-
-def check_payment_keyboard(order_id: str) -> InlineKeyboardMarkup:
-    """Keyboard shown while a payment is still pending."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔄 Проверить оплату",
-                    callback_data=f"check_payment:{order_id}",
+                    text="🆘 Поддержка",
+                    callback_data="support_start",
                 )
             ],
             [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
@@ -871,12 +852,13 @@ async def _send_candidate_card(
     await message.answer(text, reply_markup=reply_markup)
 
 
-# --- Subscription & Platega SBP payments ----------------------------------------
+# --- Subscription & PayCore SBP payments ----------------------------------------
 
 
 @router.callback_query(F.data == "subscription_info")
 async def cb_subscription_info(callback: CallbackQuery) -> None:
     """Explain subscription benefits and show the active SBP payment button."""
+    asyncio.create_task(paycore_client.warmup_paycore())
     await callback.message.answer(
         f"💎 <b>Подписка WorkScope — {SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней</b>\n\n"
         "Что входит:\n"
@@ -894,116 +876,40 @@ async def cb_subscription_info(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "payment_sbp")
 async def cb_payment_sbp(callback: CallbackQuery) -> None:
-    """Create a pending order and request an SBP payment URL from Platega."""
+    """Create a PayCore invoice after the user accepts the public offer."""
     user_id = callback.from_user.id
-    if not platega.is_configured():
-        await callback.message.answer(
-            "💳 Оплата по СБП пока недоступна: платёжные ключи ещё не подключены.\n\n"
-            "Напишите в «🆘 Поддержку» — поможем активировать подписку.",
-            reply_markup=back_keyboard(),
-        )
-        await callback.answer()
-        return
-
-    order_id = await db.create_order(user_id, SUBSCRIPTION_PRICE_RUB)
-    try:
-        payment = await platega.create_sbp_payment(
-            order_id=order_id,
-            user_id=user_id,
-            amount=SUBSCRIPTION_PRICE_RUB,
-            username=callback.from_user.username,
-        )
-    except platega.PlategaError as exc:
-        logger.warning("Platega payment creation failed for %s: %s", user_id, exc)
-        await callback.message.answer(
-            "⚠️ Не удалось сформировать ссылку на оплату. Попробуйте чуть позже "
-            "или напишите в «🆘 Поддержку».",
-            reply_markup=back_keyboard(),
-        )
-        await callback.answer()
-        return
-
-    await db.attach_platega_tx(order_id, payment["transaction_id"])
-    await callback.message.answer(
-        f"💳 <b>Подписка WorkScope — {SUBSCRIPTION_PRICE_RUB} ₽ / {SUBSCRIPTION_DAYS} дней</b>\n\n"
-        "Оплатите по СБП по ссылке ниже, затем нажмите «🔄 Проверить оплату».\n"
-        "Автоматических списаний нет — продление только вручную.",
-        reply_markup=payment_keyboard(payment["redirect"], order_id),
-        disable_web_page_preview=True,
+    await callback.answer()
+    status_message = await callback.message.answer(
+        "⏳ Формируем счёт на оплату..."
     )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("check_payment:"))
-async def cb_check_payment(callback: CallbackQuery) -> None:
-    """Check a pending order via Platega; idempotently activate on CONFIRMED."""
-    order_id = (callback.data or "").split(":", 1)[1]
-    order = await db.get_order(order_id)
-    if order is None or int(order["user_id"]) != callback.from_user.id:
-        await callback.answer("Заказ не найден.", show_alert=True)
-        return
-    if order["status"] == "paid":
-        await callback.message.answer(
-            "✅ Подписка уже активна — повторно оплачивать не нужно.",
-            reply_markup=main_menu_keyboard(),
+    try:
+        invoice = await paycore_client.create_invoice(user_id)
+    except paycore_client.PayCoreError as exc:
+        logger.warning("PayCore invoice creation failed for %s: %s", user_id, exc)
+        await status_message.edit_text(
+            "⚠️ Не удалось сформировать счёт на оплату.\n\n"
+            "🆘 Напишите в поддержку — поможем с оплатой.",
+            reply_markup=payment_support_keyboard(),
         )
-        await callback.answer()
         return
 
-    status = ""
-    if order["platega_tx_id"]:
-        status = await platega.get_transaction_status(order["platega_tx_id"])
-    if status == "CONFIRMED":
-        activated_for = await db.mark_order_paid(order_id, order["platega_tx_id"])
-        if activated_for is not None:
-            await notify_subscription_paid(callback.bot, activated_for)
-        else:
-            await callback.message.answer(
-                "✅ Подписка уже активна — повторно оплачивать не нужно.",
-                reply_markup=main_menu_keyboard(),
-            )
-    else:
-        await callback.message.answer(
-            "⏳ Оплата ещё не поступила. После оплаты в СБП нажмите "
-            "«🔄 Проверить оплату» ещё раз.",
-            reply_markup=check_payment_keyboard(order_id),
-        )
-    await callback.answer()
-
-
-async def process_platega_confirmation(
-    tx_id: str, order_id: str = "", amount: Optional[Any] = None
-) -> Optional[int]:
-    """Map a CONFIRMED webhook to an order and activate it exactly once.
-
-    Returns the user_id only when this webhook performed the pending -> paid
-    transition; duplicate webhooks return None.
-    """
-    if amount is not None:
-        try:
-            if float(amount) < SUBSCRIPTION_PRICE_RUB:
-                logger.warning("Ignoring underpaid Platega webhook tx=%s", tx_id)
-                return None
-        except (TypeError, ValueError):
-            return None
-    if order_id:
-        return await db.mark_order_paid(order_id, tx_id or None)
-    if tx_id:
-        order = await db.get_order_by_tx(tx_id)
-        if order is not None:
-            return await db.mark_order_paid(str(order["order_id"]), tx_id)
-    return None
-
-
-async def notify_subscription_paid(bot: Bot, user_id: int) -> None:
-    """Tell the user their subscription is active."""
-    await bot.send_message(
-        user_id,
-        f"✅ <b>Оплата получена! Подписка WorkScope активна на {SUBSCRIPTION_DAYS} дней.</b>\n\n"
-        f"До {SUBSCRIPTION_DAILY_LIMIT} поисков в день, ежедневный авто-радар в 10:00 МСК "
-        "и приоритетная обработка.\n"
-        "Автоматических списаний нет — продление вручную.",
-        reply_markup=main_menu_keyboard(),
+    await status_message.edit_text(
+        f"💳 <b>Счёт на оплату WorkScope Pro</b>\n\n"
+        f"Подписка на {SUBSCRIPTION_DAYS} дней · счёт №"
+        f"<code>{escape(invoice.invoice_id)}</code>\n"
+        "Автоматических списаний нет — продление только вручную.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=f"💳 Перейти к оплате ({invoice.exact_amount} ₽)",
+                        web_app=WebAppInfo(url=invoice.pay_url),
+                    )
+                ],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")],
+            ]
+        ),
+        disable_web_page_preview=True,
     )
 
 

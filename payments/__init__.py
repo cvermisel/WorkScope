@@ -1,5 +1,5 @@
-"""Payment provider integrations."""
+"""Payment service integrations."""
 
-from . import platega
+from . import paycore_client
 
-__all__ = ["platega"]
+__all__ = ["paycore_client"]

@@ -2,7 +2,7 @@
 
 Runs three coroutines concurrently:
   * an aiohttp web server exposing ``GET /health`` (Render port-binding check)
-    and ``POST /platega/callback`` (idempotent payment webhook);
+    and ``POST /webhook/paycore`` (idempotent payment webhook);
   * the aiogram long-polling loop;
   * a daily scheduler for auto-radars and renewal reminders at 10:00 MSK.
 
@@ -11,8 +11,13 @@ the bot handles updates.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
+from html import escape
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -22,9 +27,14 @@ from aiohttp import web
 
 import db
 import handlers
-from config import AUTO_RADAR_HOUR_UTC, BOT_TOKEN, PORT
+from config import (
+    AUTO_RADAR_HOUR_UTC,
+    BOT_TOKEN,
+    PAYCORE_API_KEY,
+    PORT,
+    SUBSCRIPTION_PRICE_RUB,
+)
 from handlers import router
-from payments import platega
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,61 +48,108 @@ async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK", status=200)
 
 
-async def platega_callback_handler(request: web.Request) -> web.Response:
-    """Idempotently activate a subscription on a Platega CONFIRMED webhook.
+async def process_paycore_invoice(invoice_id: str, user_id: int) -> int | None:
+    """Create an idempotency record, then activate the matching invoice once."""
+    await db.get_or_create_user(user_id, None)
+    pool = db.get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO payments (order_id, user_id, amount, status)
+            VALUES ($1, $2, $3, 'pending')
+            ON CONFLICT (order_id) DO NOTHING;
+            """,
+            invoice_id,
+            user_id,
+            SUBSCRIPTION_PRICE_RUB,
+        )
 
-    Verified with X-MerchantId / X-Secret headers. Platega expects HTTP 200 and
-    ignores the response body; duplicates are safe no-ops.
-    """
-    if not platega.verify_webhook_headers(request.headers):
-        return web.Response(status=401, text="Unauthorized")
+    order = await db.get_order(invoice_id)
+    if order is None or int(order["user_id"]) != user_id:
+        raise ValueError("PayCore invoice ID is already associated with another user.")
+    return await db.mark_order_paid(invoice_id)
+
+
+async def paycore_webhook_handler(request: web.Request) -> web.Response:
+    """Verify PayCore's signed webhook and activate its invoice idempotently."""
+    raw_body = await request.read()
+    if not PAYCORE_API_KEY:
+        return web.Response(status=403, text="Forbidden")
+    expected_signature = hmac.new(
+        PAYCORE_API_KEY.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    signature = request.headers.get("X-PayCore-Signature", "")
     try:
-        payload = await request.json()
-    except Exception:  # noqa: BLE001 - malformed webhook must not crash the server
+        supplied_signature = signature.encode("ascii")
+    except UnicodeEncodeError:
+        return web.Response(status=403, text="Forbidden")
+    if not hmac.compare_digest(expected_signature.encode("ascii"), supplied_signature):
+        return web.Response(status=403, text="Forbidden")
+
+    try:
+        payload = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return web.Response(status=400, text="Invalid JSON")
     if not isinstance(payload, dict):
         return web.Response(status=400, text="Invalid payload")
 
-    if str(payload.get("status") or "").upper() != "CONFIRMED":
-        return web.Response(status=200, text="OK")
-
-    tx_id = str(payload.get("id") or "")
-    order_id = str(payload.get("payload") or "")
     try:
-        activated_for = await handlers.process_platega_confirmation(
-            tx_id=tx_id,
-            order_id=order_id,
-            amount=payload.get("amount"),
-        )
-    except Exception:  # noqa: BLE001 - log and return 200 to avoid webhook storms
-        logger.exception("Platega webhook processing failed for tx=%s", tx_id)
-        return web.Response(status=200, text="OK")
+        invoice_id = str(payload.get("invoice_id") or "").strip()
+        raw_user_id = payload.get("external_user_id")
+        user_text = str(raw_user_id).strip()
+        user_id = int(user_text) if user_text.isdigit() else 0
+        raw_amount = payload.get("exact_amount")
+        amount = Decimal(str(raw_amount))
+        if (
+            not invoice_id
+            or user_id <= 0
+            or isinstance(raw_amount, bool)
+            or not amount.is_finite()
+            or amount <= 0
+        ):
+            return web.Response(status=400, text="Invalid invoice payload")
+    except (InvalidOperation, TypeError, ValueError):
+        return web.Response(status=400, text="Invalid invoice payload")
+
+    try:
+        activated_for = await process_paycore_invoice(invoice_id, user_id)
+    except Exception:  # noqa: BLE001 - return 500 so PayCore can retry DB failures
+        logger.exception("PayCore webhook processing failed for invoice %s", invoice_id)
+        return web.Response(status=500, text="Webhook processing failed")
 
     if activated_for is not None:
         try:
-            await handlers.notify_subscription_paid(request.app["bot"], activated_for)
-        except Exception:  # noqa: BLE001 - subscription is already active in DB
-            logger.warning("Could not notify paid user %s", activated_for)
+            await request.app["bot"].send_message(
+                activated_for,
+                f"🎉 Оплата {raw_amount} ₽ по счёту №{escape(invoice_id)} получена! "
+                "Подписка WorkScope Pro активирована на 30 дней.",
+            )
+        except Exception:  # noqa: BLE001 - subscription is already active
+            logger.exception(
+                "Could not notify user %s about PayCore invoice %s",
+                activated_for,
+                invoice_id,
+            )
     return web.Response(status=200, text="OK")
 
 
 def run_web_server(bot: Bot) -> web.Application:
-    """Build the aiohttp application with health and Platega webhook routes."""
+    """Build the aiohttp application with health and PayCore webhook routes."""
     app = web.Application()
     app["bot"] = bot
     app.router.add_get("/health", health_handler)
-    app.router.add_post("/platega/callback", platega_callback_handler)
+    app.router.add_post("/webhook/paycore", paycore_webhook_handler)
     return app
 
 
 async def _serve_web_server(bot: Bot) -> None:
-    """Serve the health and webhook endpoints forever (until cancelled)."""
+    """Serve the health and payment webhook endpoints forever (until cancelled)."""
     app = run_web_server(bot)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
     await site.start()
-    logger.info("Health & webhook server listening on 0.0.0.0:%s", PORT)
+    logger.info("Health & PayCore webhook server listening on 0.0.0.0:%s", PORT)
 
     try:
         # Block forever; gather() cancels this when polling stops.

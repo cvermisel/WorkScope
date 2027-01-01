@@ -94,13 +94,10 @@ PUBLIC_OFFER_URL: str = (
     "https://telegra.ph/Polzovatelskoe-soglashenie-Publichnaya-oferta-servisa-WorkScope-12-30"
 )
 
-# --- Platega.io (SBP payments) ---
-PLATEGA_MERCHANT_ID: str = os.getenv("PLATEGA_MERCHANT_ID", "").strip()
-PLATEGA_SECRET_KEY: str = os.getenv("PLATEGA_SECRET_KEY", "").strip()
-PLATEGA_API_BASE_URL: str = os.getenv(
-    "PLATEGA_API_BASE_URL", "https://api.payplatform.cc"
-).strip().rstrip("/")
-PLATEGA_SBP_METHOD: int = 2
+# --- PayCore payments ---
+PAYCORE_API_URL: str = os.getenv("PAYCORE_API_URL", "").strip().rstrip("/")
+PAYCORE_API_KEY: str = os.getenv("PAYCORE_API_KEY", "").strip()
+PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 # Candidates below this score are unrelated and never shown (incl. score-1).
 PARTIAL_CANDIDATE_SCORE: int = 5
