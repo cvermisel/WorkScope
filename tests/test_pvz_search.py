@@ -1055,11 +1055,12 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
             _pvz_item(id="over", name="Игорь Морозов", salary=58000),
             _pvz_item(id="ok2", name="Анна Орлова", salary=None, about="г. Иркутск. Работа в ПВЗ Wildberries 3 года, выдача заказов Ozon. Зарплата по договорённости. Обновлено 2025"),
         ]
+        sent_ids = []
 
         async def fake_chat_json(system_prompt, user_content, temperature=0.3):
             payload = json.loads(user_content)
             ids = [c["id"] for c in payload["candidates"]]
-            self.assertNotIn("over", ids)
+            sent_ids.extend(ids)
             return json.dumps(
                 {
                     "candidates": [
@@ -1075,9 +1076,10 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
             out = asyncio.run(llm_service.score_resumes(filters, items))
         finally:
             llm_service._chat_json = orig_chat
+        self.assertEqual(sent_ids, ["ok1", "over", "ok2"])
         self.assertEqual({c["id"] for c in out}, {"ok1", "ok2"})
 
-    def test_overqualified_executives_rejected_before_llm(self):
+    def test_overqualified_executives_reach_llm_but_are_rejected(self):
         titles = [
             "Региональный директор по развитию ПВЗ",
             "Руководитель сети пунктов выдачи",
@@ -1096,10 +1098,11 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
             self.assertTrue(llm_service.is_overqualified(item))
             self.assertFalse(aggregator._passes_pvz_strict(item, PVZ_TEST_FILTERS))
 
-        called = {"n": 0}
+        captured = {}
 
         async def fake_chat_json(system_prompt, user_content, temperature=0.3):
-            called["n"] += 1
+            captured["system"] = system_prompt
+            captured["user"] = user_content
             return '{"candidates": []}'
 
         orig_chat = llm_service._chat_json
@@ -1109,7 +1112,11 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
         finally:
             llm_service._chat_json = orig_chat
         self.assertEqual(out, [])
-        self.assertEqual(called["n"], 0)
+        payload = json.loads(captured["user"])
+        self.assertEqual({c["id"] for c in payload["candidates"]}, {c["id"] for c in items})
+        self.assertIn("up to 4 candidates total", captured["system"])
+        self.assertIn("hands-on shift workers", captured["system"])
+        self.assertIn("Exclude corporate/office managers", captured["system"])
 
 
 class TestPvzAntiGarbage(unittest.TestCase):
@@ -1984,7 +1991,7 @@ class TestPvzStrictRoleFit(unittest.TestCase):
             with self.subTest(case=label, layer="llm_eligible"):
                 self.assertFalse(llm_service._is_pvz_eligible(item, filters))
 
-    def test_score_resumes_never_sends_bans_to_llm_and_ignores_llm_smuggling(self):
+    def test_score_resumes_sends_eight_candidates_to_llm_and_filters_smuggling(self):
         filters = dict(PVZ_TEST_FILTERS)
         good = [
             self._person_item(
@@ -2012,16 +2019,36 @@ class TestPvzStrictRoleFit(unittest.TestCase):
                 "г. Шелехов. Выдача заказов Wildberries в пункте выдачи. Обновлено 2026",
             ),
         ]
-        bad = [item for _label, item, _rf in self._all_bad_cases()]
+        bad = [
+            self._person_item(
+                201,
+                "Водитель",
+                "г. Иркутск. Водитель, обновлено 2025",
+            ),
+            self._person_item(
+                202,
+                "Оператор ПВЗ",
+                "г. Иркутск. Работа в пункте выдачи Wildberries. Обновлено 2025",
+            ) | {"age": 17},
+            self._person_item(
+                203,
+                "Оператор ПВЗ",
+                "г. Иркутск. Опыт работы в пункте выдачи Ozon. Обновлено 2023",
+            ),
+        ]
+        bad[0]["source"] = "Avito"
+        bad[1]["source"] = "SuperJob"
         all_items = good + bad
         good_ids = {c["id"] for c in good}
         bad_ids = {c["id"] for c in bad}
-        self.assertEqual(len(bad_ids), len(bad))  # fixtures have unique ids
+        self.assertEqual(len(all_items), 8)
+        self.assertEqual(len(bad_ids), len(bad))
+        self.assertTrue(all(not llm_service._is_pvz_eligible(c, filters) for c in bad))
 
         captured = {}
 
         async def malicious_chat_json(system_prompt, user_content, temperature=0.3):
-            # Pretend the LLM tries to return EVERY banned item with score 10.
+            # Pretend the LLM tries to return every candidate with score 10.
             payload = json.loads(user_content)
             captured["user"] = user_content
             captured["llm_ids"] = [c["id"] for c in payload["candidates"]]
@@ -2051,12 +2078,10 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         finally:
             llm_service._chat_json = orig_chat
 
-        # 1. Not a single banned resume reached the LLM prompt or candidate list.
-        self.assertTrue(good_ids <= set(captured["llm_ids"]))
-        for bid in bad_ids:
-            self.assertNotIn(bid, captured["llm_ids"])
-            self.assertNotIn(f'"{bid}"', captured["user"])
-        # 2. Even though fake LLM emitted all banned ids at score 10, none appear.
+        # All eight active inputs reach the model; final validation still rejects bad fits.
+        self.assertEqual(set(captured["llm_ids"]), good_ids | bad_ids)
+        self.assertEqual(len(captured["llm_ids"]), 8)
+        # Even though the fake LLM scores every input highly, invalid candidates do not appear.
         self.assertTrue(out)
         self.assertLessEqual(len(out), 4)
         self.assertTrue({c["id"] for c in out} <= good_ids)

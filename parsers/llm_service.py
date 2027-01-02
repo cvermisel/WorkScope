@@ -250,6 +250,12 @@ _PVZ_SCORE_SYSTEM_ADDENDUM = (
     "(6-8/10 tier — give solid transferable candidates 6, 7 or 8, NEVER 5 and "
     "never cap them at 5-6 for a non-exact title). From the 6-8 pool select the "
     "3-4 strongest candidates (up to 4 cards total, never more than 4). "
+    "SELECTION LIMIT AND FRONTLINE FIT: return up to 4 candidates total, never more, "
+    "choosing only the strongest suitable hands-on shift workers for PVZ/pickup-point, "
+    "warehouse or retail work (for example order handling, goods receiving, stocking "
+    "or cashier/customer-facing floor work). Exclude corporate/office managers, "
+    "B2B/sales managers and executives; do not include them as fallback when fewer "
+    "than 4 suitable frontline candidates are available. "
     "STRICT REJECTION — SCORE 1 AND NEVER OUTPUT (even if the snippet mentions "
     "Wildberries, Ozon or маркетплейс): unrelated professions such as водитель "
     "(drivers), курьер without pickup-point desk work (delivery couriers), повар "
@@ -728,7 +734,7 @@ def _board_batch_card(resume: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_pvz_eligible(resume: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Deterministic pre-LLM PVZ gate: role fit, geo, anti-garbage, budget, age, level.
+    """Final PVZ eligibility check after LLM scoring.
 
     Scoped to PVZ searches only; non-PVZ scoring never calls this helper.
     """
@@ -795,8 +801,6 @@ async def score_resumes(
         prepared: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for r in raw_resumes:
-            if not _is_pvz_eligible(r, filters):
-                continue
             salary = (
                 r.get("salary")
                 if r.get("salary") is not None

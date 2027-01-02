@@ -244,17 +244,18 @@ _PVZ_SCORE_SYSTEM_ADDENDUM = (
     "SCORING TIERS & RANK ORDER: (1) rank direct Wildberries/Ozon/ПВЗ experience "
     "FIRST with scores 8-10 (8-10/10 tier, best tier 9-10 for stable 1+ year "
     "pickup-point tenure, clean salary fit and active 2024-2026 profile); "
-    "within this top tier, rank frontline shift candidates aged 18–35 with direct "
-    "experience in PVZ, Wildberries, Ozon, Яндекс Маркет, order pickup/warehouse, "
-    "or retail cashier and salary <= 65,000 ₽ highest at 8-10/10. "
     "(2) strong transferable retail seller/cashier, order pickup/dispatch, "
     "warehouse goods receiving (кладовщик/приёмка) or customer-service "
     "administrator (менеджер по работе с клиентами) candidates score 6-8 "
     "(6-8/10 tier — give solid transferable candidates 6, 7 or 8, NEVER 5 and "
     "never cap them at 5-6 for a non-exact title). From the 6-8 pool select the "
     "3-4 strongest candidates (up to 4 cards total, never more than 4). "
-    "For PVZ/marketplace roles (оператор ПВЗ, менеджер ПВЗ, пункт выдачи), prioritize candidates aged 18–35 with direct Wildberries/Ozon/order-pickup experience and rate generic retail cashiers aged 50+ without marketplace experience at 3–4/10. "
-    "Rate overqualified office \"менеджер по работе с клиентами\" profiles (5+ years office/B2B experience or salary > 65,000 ₽) lower at 6/10 (fallback tier) — NEVER reject them completely (score 1) if there are fewer than 2 frontline PVZ candidates in the city, so regional searches always return at least 2–3 usable candidates while putting young PVZ candidates strictly first. "
+    "SELECTION LIMIT AND FRONTLINE FIT: return up to 4 candidates total, never more, "
+    "choosing only the strongest suitable hands-on shift workers for PVZ/pickup-point, "
+    "warehouse or retail work (for example order handling, goods receiving, stocking "
+    "or cashier/customer-facing floor work). Exclude corporate/office managers, "
+    "B2B/sales managers and executives; do not include them as fallback when fewer "
+    "than 4 suitable frontline candidates are available. "
     "STRICT REJECTION — SCORE 1 AND NEVER OUTPUT (even if the snippet mentions "
     "Wildberries, Ozon or маркетплейс): unrelated professions such as водитель "
     "(drivers), курьер without pickup-point desk work (delivery couriers), повар "
@@ -733,7 +734,7 @@ def _board_batch_card(resume: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_pvz_eligible(resume: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Deterministic pre-LLM PVZ gate: role fit, geo, anti-garbage, budget, age, level.
+    """Final PVZ eligibility check after LLM scoring.
 
     Scoped to PVZ searches only; non-PVZ scoring never calls this helper.
     """
@@ -800,8 +801,6 @@ async def score_resumes(
         prepared: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for r in raw_resumes:
-            if not _is_pvz_eligible(r, filters):
-                continue
             salary = (
                 r.get("salary")
                 if r.get("salary") is not None
