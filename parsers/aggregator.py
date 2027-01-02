@@ -442,10 +442,10 @@ def _status_from_text(text: str) -> Optional[str]:
 
 
 def _passes_pvz_strict(item: dict[str, Any], filters: dict[str, Any]) -> bool:
-    """Strict PVZ role-fit, anti-garbage, budget, age, freshness and level gate.
+    """Strict PVZ eligibility check for explicit validation callers.
 
-    Applied to both snippet-only stubs and enriched profiles before they reach
-    the LLM. Non-PVZ searches never call this helper.
+    Profile resolution deliberately leaves role fit, budget, age, freshness and
+    level evaluation to the LLM so all active collected resumes can be scored.
     """
     if not common.is_pvz_filters(filters):
         return True
@@ -886,8 +886,8 @@ async def resolve_profiles(
         MIN_ENRICHED_CHARS bar.
 
     After enrichment every candidate is whitespace-normalised and re-checked for
-    the "не ищет работу" marker and a stale (zombie) activity year, so a
-    failed-enrichment stub can never smuggle an inactive or 2020 profile through.
+    the "не ищет работу" marker. PVZ role fit, budget, age, freshness and level
+    are evaluated by the LLM rather than used to drop profiles before scoring.
 
     One fetch per URL keeps listing expansion + enrichment to a single round trip,
     and at most MAX_INDIVIDUAL_PROFILES profiles are returned.
@@ -951,7 +951,7 @@ async def resolve_profiles(
         ):
             return
         if pvz_mode:
-            if not _is_geographically_valid(candidate, filters) or not _passes_pvz_strict(candidate, filters):
+            if not _is_geographically_valid(candidate, filters):
                 return
             person_keys = common.candidate_dedup_keys(candidate)
             if person_keys and (person_keys & seen_person_keys):
@@ -972,8 +972,8 @@ async def resolve_profiles(
             # that block direct scraping from cloud IPs (including
             # Avito/GorodRabot/SuperJob), the candidate's Google
             # title + snippet are preserved so llm_service can still score it
-            # alongside HH.ru candidates (>= 35 chars, not "не ищет работу", no
-            # stale activity year). Other boards keep the stricter detail bar.
+            # alongside HH.ru candidates. Inactive and too-short snippets are
+            # still rejected; candidate fit is evaluated by the LLM.
             if trace:
                 trace.enrich_fail += 1
             if not _stub_survives_failed_enrichment(item, filters):
@@ -1070,16 +1070,12 @@ async def resolve_profiles(
     resolved = [
         c for c in resolved if not _is_inactive(c.get("title"), c.get("about"))
     ]
-    # Drop zombie/old resumes (older than freshness window or older than 18 months
-    # when an explicit calendar date like careerist 'от 03 Сентября 2024' is present).
+    # Non-PVZ searches keep the existing stale-profile filter. PVZ freshness and
+    # candidate fit are evaluated after LLM scoring so the full active pool is scored.
     now = datetime.now(timezone.utc)
     current_year = now.year
     before_stale = len(resolved)
-    if pvz_mode:
-        # PVZ rule: ban activity years <2024 (require 2024-2026), not <2025.
-        resolved = [c for c in resolved if not common.is_pvz_stale(c)]
-        resolved = [c for c in resolved if _passes_pvz_strict(c, filters)]
-    else:
+    if not pvz_mode:
         resolved = _drop_stale(resolved, current_year)
         dated_dropped = []
         for c in resolved:

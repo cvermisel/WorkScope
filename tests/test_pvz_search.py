@@ -707,8 +707,8 @@ class TestResolveProfilesIntegration(unittest.TestCase):
         pvz_urls = {x["resume_url"] for x in pvz_out}
         self.assertIn("https://hh.ru/resume/1111111111111111", pvz_urls)
         self.assertIn("https://hh.ru/resume/2222222222222222", pvz_urls)
-        # Non-PVZ body without PVZ evidence and catalog listing stay banned.
-        self.assertNotIn("https://hh.ru/resume/3333333333333333", pvz_urls)
+        # Retail profiles without explicit PVZ evidence reach the LLM for semantic evaluation.
+        self.assertIn("https://hh.ru/resume/3333333333333333", pvz_urls)
         self.assertNotIn("https://hh.ru/resumes?text=%D0%BF%D0%B2%D0%B7", pvz_urls)
 
         # Non-PVZ search keeps the exact pre-existing strict bar (unchanged).
@@ -1243,7 +1243,7 @@ class TestPvzAntiGarbage(unittest.TestCase):
             aggregator._fetch_page_html = orig_fetch
             aggregator.common.new_session = orig_session
 
-        self.assertEqual([c["id"] for c in out], ["good"])
+        self.assertEqual({c["id"] for c in out}, {"good", "old", "young"})
 
 
 class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
@@ -2108,6 +2108,87 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         finally:
             llm_service._chat_json = orig_chat
         self.assertEqual(low_out, [])
+
+    def test_aggregate_resumes_sends_all_eight_active_profiles_to_llm(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        profile_specs = [
+            ("Оператор ПВЗ", "Опыт в пункте выдачи Wildberries. Обновлено 2025", 30, 50000),
+            ("Продавец-кассир", "Работа на кассе в магазине. Обновлено 2025", 35, 48000),
+            ("Кладовщик", "Приёмка и учёт товара на складе. Обновлено 2025", 40, 55000),
+            ("Директор склада", "Управление складом Wildberries. Обновлено 2025", 50, 90000),
+            ("Водитель", "Опыт работы водителем. Обновлено 2025", 32, 45000),
+            ("Оператор ПВЗ", "Опыт в пункте выдачи Ozon. Обновлено 2023", 29, 50000),
+            ("Оператор ПВЗ", "Работа в пункте выдачи Wildberries. Обновлено 2025", 17, 30000),
+            ("Продавец-кассир", "Работа с кассой и покупателями. Обновлено 2025", 38, 90000),
+        ]
+        profiles = []
+        for index, (title, about, age, salary) in enumerate(profile_specs):
+            source, host, path = (
+                ("HH.ru", "hh.ru", "resume")
+                if index % 3 == 0
+                else (
+                    ("Avito", "www.avito.ru", "irkutsk/rezume")
+                    if index % 3 == 1
+                    else ("SuperJob", "irkutsk.superjob.ru", "resume")
+                )
+            )
+            profile_id = f"pool-{index}"
+            url_id = f"800000000000000{index}"
+            resume_path = (
+                f"{path}/candidate_{url_id}" if source == "Avito" else f"{path}/{url_id}"
+            )
+            profiles.append(
+                _pvz_item(
+                    id=profile_id,
+                    name=f"Кандидат Профиль{index}",
+                    title=title,
+                    about=f"г. Иркутск. {about}",
+                    age=age,
+                    salary=salary,
+                    last_active_year=2023 if index == 5 else None,
+                    resume_url=f"https://{host}/{resume_path}",
+                    source=source,
+                )
+            )
+
+        class _Session:
+            async def close(self):
+                pass
+
+        async def fake_collect_resumes(_filters):
+            return [dict(profile) for profile in profiles], ["HH.ru", "Avito", "SuperJob"]
+
+        async def fail_fetch(_session, _url):
+            return None
+
+        captured = {}
+
+        async def fake_chat_json(_system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            captured["ids"] = [candidate["id"] for candidate in payload["candidates"]]
+            return '{"candidates": []}'
+
+        original_collect = aggregator.collect_resumes
+        original_fetch = aggregator._fetch_page_html
+        original_new_session = aggregator.common.new_session
+        original_chat = llm_service._chat_json
+        aggregator.collect_resumes = fake_collect_resumes
+        aggregator._fetch_page_html = fail_fetch
+        aggregator.common.new_session = lambda: _Session()
+        llm_service._chat_json = fake_chat_json
+        try:
+            result = asyncio.run(aggregator.aggregate_resumes(filters))
+        finally:
+            aggregator.collect_resumes = original_collect
+            aggregator._fetch_page_html = original_fetch
+            aggregator.common.new_session = original_new_session
+            llm_service._chat_json = original_chat
+
+        expected_ids = [profile["id"] for profile in profiles]
+        self.assertEqual(result.raw_count, 8)
+        self.assertEqual(captured["ids"], expected_ids, result.trace.warnings)
+        self.assertEqual(result.relevant_count, 8)
+        self.assertEqual(result.trace.profile_count, 8)
 
     def test_pvz_four_cards_from_one_board_and_direct_ranked_first(self):
         filters = dict(PVZ_TEST_FILTERS)
