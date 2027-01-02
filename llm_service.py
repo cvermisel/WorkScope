@@ -165,13 +165,11 @@ _JSON_FORMAT_INSTRUCTION = (
 )
 
 # Maximum number of fetched resumes handed to the LLM for scoring in one call.
-# Kept small so a single prompt (15 candidates at ~350 chars each) uses only
-# ~2,500 tokens — roughly 3x below Groq's 8,000 token-per-minute free-tier cap.
-MAX_SCORED_RESUMES = 15
+MAX_SCORED_RESUMES = 8
 
-# Per-candidate resume text cap (1400 chars). Guards against long page dumps and
+# Per-candidate resume text cap (600 chars). Guards against long page dumps and
 # keeps title/city/salary/status/age/experience/activity/skills in the summary.
-MAX_RESUME_TEXT_CHARS = 1400
+MAX_RESUME_TEXT_CHARS = 600
 
 # Candidates who state they are not job-hunting are never scored or shown.
 _INACTIVE_MARKER = "не ищет работу"
@@ -179,7 +177,7 @@ _INACTIVE_MARKER = "не ищет работу"
 # High-throughput Groq free model used automatically when the primary model
 # rejects a request with HTTP 413 (payload too large) or 429 (token-per-minute
 # limit under concurrent users).
-FALLBACK_MODEL = "llama-3.1-8b-instant"
+FALLBACK_MODEL = "llama-3.3-70b-versatile"
 
 # --- Grade protection ----------------------------------------------------------
 # Line/operational roles where hiring managers do not want overqualified staff.
@@ -621,16 +619,15 @@ async def _chat_json(system_prompt: str, user_content: str, temperature: float) 
 def _compact_resumes(raw_resumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Reduce raw resumes to the fields the model actually needs.
 
-    Each candidate's free text is capped at MAX_RESUME_TEXT_CHARS so the whole
-    prompt stays tiny and never trips the provider's payload / token-per-minute
-    limits.
+    Each candidate's free text is capped at MAX_RESUME_TEXT_CHARS and the caller
+    limits the candidate count so Groq requests stay within its token budget.
     """
     compact = []
     for resume in raw_resumes:
         about = resume.get("about")
         if isinstance(about, str):
             # Normalise non-breaking spaces before capping so the prompt text is
-            # clean and the 1400-char budget is spent on real words only.
+            # clean and the 600-char budget is spent on real words only.
             about = _normalise_ws(about)[:MAX_RESUME_TEXT_CHARS]
         compact.append(
             {
@@ -701,7 +698,7 @@ async def score_resumes(
 ) -> list[dict[str, Any]]:
     """Score, filter and rank resumes, returning enriched candidate cards.
 
-    All fetched resumes (up to MAX_SCORED_RESUMES) are passed straight to the LLM
+    Up to MAX_SCORED_RESUMES fetched resumes are passed straight to the LLM
     so it can judge semantic relevance itself (e.g. "сотрудник кофейни" or
     "бармен" for "Бариста") instead of a brittle substring pre-filter. Only
     genuinely relevant candidates are kept: exact matches and same-trade

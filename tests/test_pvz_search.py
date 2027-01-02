@@ -763,9 +763,9 @@ def _pvz_item(**overrides):
 
 
 class TestPvzTextCapAndDedup(unittest.TestCase):
-    def test_profile_and_llm_text_cap_is_1400_with_essential_fields(self):
+    def test_profile_cap_is_1400_and_llm_summary_cap_is_600(self):
         self.assertEqual(aggregator.MAX_PROFILE_CHARS, 1400)
-        self.assertEqual(llm_service.MAX_RESUME_TEXT_CHARS, 1400)
+        self.assertEqual(llm_service.MAX_RESUME_TEXT_CHARS, 600)
         self.assertEqual(common.MAX_RESUME_TEXT_CHARS, 1400)
 
         long_body = "Описание опыта работы и навыков сотрудника. " * 250
@@ -826,10 +826,49 @@ class TestPvzTextCapAndDedup(unittest.TestCase):
                 }
             ]
         )
-        self.assertLessEqual(len(compact[0]["about"]), 1400)
+        self.assertLessEqual(len(compact[0]["about"]), 600)
         self.assertEqual(compact[0]["city"], "Иркутск")
         self.assertEqual(compact[0]["salary"], 52000)
         self.assertEqual(compact[0]["skills"], ["Ozon"])
+
+    def test_score_resumes_caps_groq_payload_at_eight_candidates(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        resumes = [
+            {
+                "id": str(i),
+                "title": "Оператор ПВЗ",
+                "city": "Иркутск",
+                "about": "Опыт работы в пункте выдачи Wildberries. " + ("опыт " * 200),
+                "resume_url": f"https://hh.ru/resume/{i:016d}",
+                "source": "HH.ru",
+            }
+            for i in range(1, 11)
+        ]
+        captured = {}
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            captured["candidates"] = payload["candidates"]
+            return json.dumps(
+                {
+                    "candidates": [
+                        {"id": candidate["id"], "score": 8}
+                        for candidate in payload["candidates"]
+                    ]
+                }
+            )
+
+        original_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            asyncio.run(llm_service.score_resumes(filters, resumes))
+        finally:
+            llm_service._chat_json = original_chat
+
+        self.assertEqual(len(captured["candidates"]), 8)
+        self.assertTrue(
+            all(len(candidate["about"]) <= 600 for candidate in captured["candidates"])
+        )
 
     def test_resolve_profiles_enriched_cap_and_cross_board_dedup(self):
         page_text = (
