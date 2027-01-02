@@ -808,10 +808,9 @@ async def score_resumes(
         except (TypeError, ValueError):
             score = 0
 
-        # Below-threshold scores are not shown to the business owner.
+        # Keep the model's PVZ shortlist even when its scores are below the
+        # generic partial-candidate threshold; the prompt handles PVZ relevance.
         if pvz_mode:
-            if score < 5:
-                continue
             if (
                 common.has_pvz_garbage_markers(resume)
                 or _is_banned_resume_url(resume)

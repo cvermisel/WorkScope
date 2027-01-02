@@ -2113,7 +2113,7 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         self.assertTrue(all(c["score"] >= 5 for c in out))
         self.assertEqual(next(c["score"] for c in out if c["id"] == good[3]["id"]), 5)
 
-        # Scores below the new PVZ minimum of 5 do not survive.
+        # PVZ results are not discarded by a post-LLM score floor.
         async def low_score_chat(system_prompt, user_content, temperature=0.3):
             payload = json.loads(user_content)
             return json.dumps(
@@ -2132,7 +2132,8 @@ class TestPvzStrictRoleFit(unittest.TestCase):
             )
         finally:
             llm_service._chat_json = orig_chat
-        self.assertEqual(low_out, [])
+        self.assertEqual(len(low_out), 4)
+        self.assertTrue(all(c["score"] == 4 for c in low_out))
 
     def test_aggregate_resumes_sends_all_eight_active_profiles_to_llm(self):
         filters = dict(PVZ_TEST_FILTERS)
