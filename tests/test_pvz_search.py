@@ -564,10 +564,10 @@ class TestPvzLlmScoringAndGuards(unittest.TestCase):
                     {"city": "Иркутск", "keywords": ["ПВЗ"]}, [dict(resume)]
                 )
             )
-            self.assertIn("Продавец-кассир", captured["system"])
-            self.assertIn("Администратор", captured["system"])
-            self.assertIn("Менеджер по работе с клиентами", captured["system"])
-            self.assertIn("PVZ ROLE MATCHING RULE", captured["system"])
+            self.assertIn("cashier work", captured["system"])
+            self.assertIn("goods receiving", captured["system"])
+            self.assertIn("PVZ FRONTLINE SHIFT SELECTION", captured["system"])
+            self.assertIn("5 is an acceptable score", captured["system"])
             self.assertEqual(len(pvz_res), 1)
             self.assertEqual(pvz_res[0]["score"], 8)
 
@@ -578,7 +578,7 @@ class TestPvzLlmScoringAndGuards(unittest.TestCase):
                 )
             )
             self.assertEqual(captured["system"], llm_service._SCORE_SYSTEM_PROMPT)
-            self.assertNotIn("PVZ ROLE MATCHING RULE", captured["system"])
+            self.assertNotIn("PVZ FRONTLINE SHIFT SELECTION", captured["system"])
         finally:
             llm_service._chat_json = orig_chat
 
@@ -1077,7 +1077,7 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
         finally:
             llm_service._chat_json = orig_chat
         self.assertEqual(sent_ids, ["ok1", "over", "ok2"])
-        self.assertEqual({c["id"] for c in out}, {"ok1", "ok2"})
+        self.assertEqual({c["id"] for c in out}, {"ok1", "over", "ok2"})
 
     def test_overqualified_executives_reach_llm_but_are_rejected(self):
         titles = [
@@ -1114,38 +1114,17 @@ class TestPvzGeoBudgetAndLevel(unittest.TestCase):
         self.assertEqual(out, [])
         payload = json.loads(captured["user"])
         self.assertEqual({c["id"] for c in payload["candidates"]}, {c["id"] for c in items})
-        self.assertIn("up to 4 candidates total", captured["system"])
-        self.assertIn("hands-on shift workers", captured["system"])
+        self.assertIn("Return up to 4 strongest suitable candidates", captured["system"])
+        self.assertIn("return the top 3 or 4", captured["system"])
+        self.assertIn("hands-on pickup-point", captured["system"])
         self.assertIn("Exclude corporate/office managers", captured["system"])
 
 
 class TestPvzAntiGarbage(unittest.TestCase):
-    def _assert_rejected_everywhere(self, item, label):
+    def _assert_rejected_by_eligibility_helpers(self, item, label):
         filters = dict(PVZ_TEST_FILTERS)
         with self.subTest(case=label, layer="aggregator_strict"):
             self.assertFalse(aggregator._passes_pvz_strict(item, filters))
-        with self.subTest(case=label, layer="llm_eligible"):
-            self.assertFalse(llm_service._is_pvz_eligible(item, filters))
-
-        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
-            payload = json.loads(user_content)
-            return json.dumps(
-                {
-                    "candidates": [
-                        {"id": c["id"], "score": 10, "experience": "ПВЗ", "pros": [], "risks": [], "question": ""}
-                        for c in payload["candidates"]
-                    ]
-                }
-            )
-
-        orig_chat = llm_service._chat_json
-        llm_service._chat_json = fake_chat_json
-        try:
-            with self.subTest(case=label, layer="score_resumes"):
-                out = asyncio.run(llm_service.score_resumes(filters, [dict(item)]))
-                self.assertEqual(out, [], f"{label} should be dropped by score_resumes")
-        finally:
-            llm_service._chat_json = orig_chat
 
     def test_vacancy_text_and_urls_rejected(self):
         cases = [
@@ -1157,9 +1136,48 @@ class TestPvzAntiGarbage(unittest.TestCase):
             ("url_vakansii", _pvz_item(resume_url="https://irkutsk.superjob.ru/vakansii/pvz-1234567.html")),
         ]
         for label, item in cases:
-            self._assert_rejected_everywhere(item, label)
+            self._assert_rejected_by_eligibility_helpers(item, label)
 
-    def test_catalog_inactive_and_stale_rejected_while_2024_kept(self):
+    def test_score_resumes_keeps_employer_vacancies_out(self):
+        filters = dict(PVZ_TEST_FILTERS)
+        vacancy = _pvz_item(
+            id="employer-vacancy",
+            title="Требуется оператор ПВЗ",
+            about="Требуется сотрудник в пункт выдачи Wildberries",
+            resume_url="https://hh.ru/resume/1234567890123456",
+        )
+        captured = {}
+
+        async def fake_chat_json(_system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            captured["ids"] = [candidate["id"] for candidate in payload["candidates"]]
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "id": candidate["id"],
+                            "score": 10,
+                            "experience": "Опыт в ПВЗ",
+                            "pros": [],
+                            "risks": [],
+                            "question": "",
+                        }
+                        for candidate in payload["candidates"]
+                    ]
+                }
+            )
+
+        original_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            out = asyncio.run(llm_service.score_resumes(filters, [vacancy]))
+        finally:
+            llm_service._chat_json = original_chat
+
+        self.assertEqual(captured["ids"], ["employer-vacancy"])
+        self.assertEqual(out, [])
+
+    def test_catalog_inactive_and_stale_eligibility_helpers(self):
         cases = [
             ("catalog_baza", _pvz_item(title="База резюме — операторы ПВЗ", about="База резюме Иркутска: оператор ПВЗ Wildberries")),
             ("catalog_naydeno", _pvz_item(about="Найдено резюме по запросу ПВЗ: 120 анкет в Иркутске")),
@@ -1171,7 +1189,7 @@ class TestPvzAntiGarbage(unittest.TestCase):
             ("stale_field_2021", _pvz_item(last_active_year=2021, about="г. Иркутск. Пункт выдачи Wildberries, выдача заказов Ozon и учёт товара.")),
         ]
         for label, item in cases:
-            self._assert_rejected_everywhere(item, label)
+            self._assert_rejected_by_eligibility_helpers(item, label)
 
         for year in (2024, 2025, 2026):
             with self.subTest(fresh_year=year):
@@ -1182,7 +1200,6 @@ class TestPvzAntiGarbage(unittest.TestCase):
                 )
                 self.assertFalse(common.is_pvz_stale(item))
                 self.assertTrue(aggregator._passes_pvz_strict(item, PVZ_TEST_FILTERS))
-                self.assertTrue(llm_service._is_pvz_eligible(item, PVZ_TEST_FILTERS))
 
     def test_filler_and_under_18_rejected_while_18_kept(self):
         filler1 = _pvz_item(
@@ -1191,8 +1208,8 @@ class TestPvzAntiGarbage(unittest.TestCase):
         filler2 = _pvz_item(
             title="Оператор ПВЗ", about="Оператор ПВЗ", salary=None, experience_years=None, skills=[]
         )
-        self._assert_rejected_everywhere(filler1, "filler_2_words")
-        self._assert_rejected_everywhere(filler2, "filler_title_echo")
+        self._assert_rejected_by_eligibility_helpers(filler1, "filler_2_words")
+        self._assert_rejected_by_eligibility_helpers(filler2, "filler_title_echo")
 
         under_age_field = _pvz_item(age=17, id="u17")
         under_age_text = _pvz_item(
@@ -1205,9 +1222,9 @@ class TestPvzAntiGarbage(unittest.TestCase):
             age=None,
             about="2012 г. р. г. Иркутск. Хочу работать оператором ПВЗ Wildberries и Ozon.",
         )
-        self._assert_rejected_everywhere(under_age_field, "age_17_field")
-        self._assert_rejected_everywhere(under_age_text, "age_16_text")
-        self._assert_rejected_everywhere(under_birth, "birth_2012")
+        self._assert_rejected_by_eligibility_helpers(under_age_field, "age_17_field")
+        self._assert_rejected_by_eligibility_helpers(under_age_text, "age_16_text")
+        self._assert_rejected_by_eligibility_helpers(under_birth, "birth_2012")
 
         # 18+ and non-underage experience phrases pass.
         adult18 = _pvz_item(id="a18", age=18)
@@ -1460,8 +1477,6 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
 
         self.assertEqual(len(resolved), 3)
         # Even the 1-word brand snippet "Wildberries" is not treated as 2-word filler.
-        for c in resolved:
-            self.assertTrue(llm_service._is_pvz_eligible(c, filters))
         self.assertIn("Wildberries", {c.get("about") for c in resolved})
 
         seen_llm_ids = []
@@ -1656,7 +1671,7 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
 
 
 class TestPvzStrictRoleFit(unittest.TestCase):
-    """Pre-LLM and LLM gates: direct PVZ + transferable ONLY, strict quality bans."""
+    """PVZ eligibility helpers and LLM-led frontline candidate selection."""
 
     @staticmethod
     def _person_item(
@@ -1736,7 +1751,6 @@ class TestPvzStrictRoleFit(unittest.TestCase):
             with self.subTest(title=item["title"]):
                 self.assertTrue(common.is_pvz_role_eligible(item))
                 self.assertTrue(aggregator._passes_pvz_strict(item, filters))
-                self.assertTrue(llm_service._is_pvz_eligible(item, filters))
 
         captured = {}
 
@@ -1773,12 +1787,11 @@ class TestPvzStrictRoleFit(unittest.TestCase):
 
         good_ids = {p["id"] for p in positives}
         self.assertEqual(set(captured["llm_ids"]), good_ids)
-        # 6 eligible people -> strict Top 4 cards, all valid, direct ranked well.
+        # The LLM shortlist is capped at four, with direct experience ranked first.
         self.assertEqual(len(out), 4)
         self.assertTrue({c["id"] for c in out} <= good_ids)
-        self.assertTrue(all(c["score"] >= 6 for c in out))
-        # Updated PVZ rubric advertises the 8-10 direct / 6-8 transferable bands.
-        for token in ("8-10", "6-8", "менеджер маркетплейсов", "кладовщик", "приёмка"):
+        self.assertTrue(all(c["score"] >= 5 for c in out))
+        for token in ("8-10", "5-8", "FRONTLINE SHIFT", "corporate/office managers"):
             self.assertIn(token, captured["system"])
 
     def _all_bad_cases(self):
@@ -1980,7 +1993,7 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         ]
         return cases
 
-    def test_unrelated_stale_inactive_geo_age_bans_rejected_everywhere(self):
+    def test_eligibility_helpers_detect_pvz_disqualifiers(self):
         filters = dict(PVZ_TEST_FILTERS)
         for label, item, expect_role_false in self._all_bad_cases():
             if expect_role_false:
@@ -1988,10 +2001,8 @@ class TestPvzStrictRoleFit(unittest.TestCase):
                     self.assertFalse(common.is_pvz_role_eligible(item))
             with self.subTest(case=label, layer="aggregator_strict"):
                 self.assertFalse(aggregator._passes_pvz_strict(item, filters))
-            with self.subTest(case=label, layer="llm_eligible"):
-                self.assertFalse(llm_service._is_pvz_eligible(item, filters))
 
-    def test_score_resumes_sends_eight_candidates_to_llm_and_filters_smuggling(self):
+    def test_score_resumes_sends_eight_and_accepts_top_four_at_score_five(self):
         filters = dict(PVZ_TEST_FILTERS)
         good = [
             self._person_item(
@@ -2010,9 +2021,9 @@ class TestPvzStrictRoleFit(unittest.TestCase):
                 city="Ангарск",
             ),
             self._person_item(
-                4, "Администратор",
-                "г. Иркутск. Администратор торгового зала, касса и клиенты. Обновлено 2025",
-                skills=["Касса"],
+                4, "Сотрудник торгового зала",
+                "г. Иркутск. Выкладка товара и помощь покупателям в магазине. Обновлено 2025",
+                skills=["Выкладка товара"],
             ),
             self._person_item(
                 5, "Оператор ПВЗ",
@@ -2043,34 +2054,50 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         bad_ids = {c["id"] for c in bad}
         self.assertEqual(len(all_items), 8)
         self.assertEqual(len(bad_ids), len(bad))
-        self.assertTrue(all(not llm_service._is_pvz_eligible(c, filters) for c in bad))
+        self.assertFalse(common.is_pvz_role_eligible(good[3]))
 
         captured = {}
 
-        async def malicious_chat_json(system_prompt, user_content, temperature=0.3):
-            # Pretend the LLM tries to return every candidate with score 10.
+        async def shortlist_chat_json(system_prompt, user_content, temperature=0.3):
             payload = json.loads(user_content)
             captured["user"] = user_content
             captured["llm_ids"] = [c["id"] for c in payload["candidates"]]
+            scores = {
+                good[0]["id"]: 9,
+                good[1]["id"]: 8,
+                good[2]["id"]: 7,
+                good[3]["id"]: 5,
+                good[4]["id"]: 4,
+            }
             return json.dumps(
                 {
                     "candidates": [
                         {
-                            "id": c["id"],
-                            "score": 10,
-                            "experience": "пытается пройти",
+                            "id": candidate_id,
+                            "score": score,
+                            "experience": "Опыт работы в сменной frontline-роли",
                             "pros": ["опыт"],
                             "risks": [],
                             "question": "Когда выйти?",
                         }
-                        for c in all_items
+                        for candidate_id, score in scores.items()
+                    ]
+                    + [
+                        {
+                            "id": "not-in-pool",
+                            "score": 10,
+                            "experience": "Неизвестный профиль",
+                            "pros": [],
+                            "risks": [],
+                            "question": "",
+                        }
                     ]
                 },
                 ensure_ascii=False,
             )
 
         orig_chat = llm_service._chat_json
-        llm_service._chat_json = malicious_chat_json
+        llm_service._chat_json = shortlist_chat_json
         try:
             out = asyncio.run(
                 llm_service.score_resumes(filters, [dict(c) for c in all_items])
@@ -2078,23 +2105,21 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         finally:
             llm_service._chat_json = orig_chat
 
-        # All eight active inputs reach the model; final validation still rejects bad fits.
+        # All eight active inputs reach the model; the model selects the suitable shortlist.
         self.assertEqual(set(captured["llm_ids"]), good_ids | bad_ids)
         self.assertEqual(len(captured["llm_ids"]), 8)
-        # Even though the fake LLM scores every input highly, invalid candidates do not appear.
-        self.assertTrue(out)
-        self.assertLessEqual(len(out), 4)
-        self.assertTrue({c["id"] for c in out} <= good_ids)
+        self.assertEqual({c["id"] for c in out}, {c["id"] for c in good[:4]})
         self.assertFalse({c["id"] for c in out} & bad_ids)
-        self.assertTrue(all(c["score"] >= 6 for c in out))
+        self.assertTrue(all(c["score"] >= 5 for c in out))
+        self.assertEqual(next(c["score"] for c in out if c["id"] == good[3]["id"]), 5)
 
-        # 3. PVZ post-LLM floor is 6: a score of 5 never survives for PVZ.
+        # Scores below the new PVZ minimum of 5 do not survive.
         async def low_score_chat(system_prompt, user_content, temperature=0.3):
             payload = json.loads(user_content)
             return json.dumps(
                 {
                     "candidates": [
-                        {"id": c["id"], "score": 5, "experience": "слабо", "pros": [], "risks": [], "question": ""}
+                        {"id": c["id"], "score": 4, "experience": "слабо", "pros": [], "risks": [], "question": ""}
                         for c in payload["candidates"]
                     ]
                 }
