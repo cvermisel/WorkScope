@@ -3,8 +3,8 @@
 Covers:
   1. ``is_pvz_role`` case-insensitive detection (ПВЗ, WB/Wildberries, Ozon/Озон,
      Яндекс Маркет) and non-PVZ roles returning False.
-  2. Plain-text PVZ queries ONLY (no OR/parentheses/quotes/site:/-inurl:): 4 exact
-     resume-first Serper templates and 4 clean HH phrases with ``text.logic=any``
+  2. Plain-text PVZ queries ONLY (no OR/parentheses/quotes/site:/-inurl:): 5 exact
+     resume-first Serper templates and 5 clean HH phrases with ``text.logic=any``
      + separate calls, Serper HTTP 400 key rotation + fallback, and relaxed PVZ
      pre-filter keeping retail/PVZ resume hits while non-PVZ stays unchanged.
   3. Relaxed title-only matching for PVZ roles:
@@ -168,10 +168,11 @@ class TestPvzQueryExpansion(unittest.TestCase):
     @staticmethod
     def _expected_plain(city: str) -> list[str]:
         return [
-            f"резюме оператор продавец {city} hh",
-            f"резюме пункт выдачи {city} авито",
-            f"резюме Wildberries Ozon {city} superjob",
-            f"резюме продавец администратор {city} городработ",
+            f"менеджер ПВЗ резюме {city} hh",
+            f"оператор ПВЗ резюме {city} hh",
+            f"пункт выдачи резюме {city} авито",
+            f"продавец-кассир резюме {city} superjob",
+            f"кладовщик резюме {city} городработ",
         ]
 
     def _assert_clean_plain(self, query: str):
@@ -185,8 +186,8 @@ class TestPvzQueryExpansion(unittest.TestCase):
         queries = search_api_parser.build_queries(
             {"city": "Иркутск", "keywords": ["ПВЗ"]}
         )
-        self.assertEqual(len(queries), 4)
-        self.assertEqual([n for _q, n in queries], [25, 25, 25, 25])
+        self.assertEqual(len(queries), 5)
+        self.assertEqual([n for _q, n in queries], [25, 25, 25, 25, 25])
         self.assertEqual([q for q, _n in queries], self._expected_plain("Иркутск"))
         for q, _n in queries:
             self._assert_clean_plain(q)
@@ -221,14 +222,21 @@ class TestPvzQueryExpansion(unittest.TestCase):
         pvz_phrases = common.search_phrases(
             {"city": "Иркутск", "keywords": ["Оператор ПВЗ"]}, limit=2
         )
-        self.assertEqual(pvz_phrases, ["оператор ПВЗ", "пункт выдачи"])
-        pvz_all4 = common.pvz_search_phrases(
-            {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}, limit=4
+        self.assertEqual(pvz_phrases, ["менеджер ПВЗ", "оператор ПВЗ"])
+        pvz_all = common.pvz_search_phrases(
+            {"city": "Иркутск", "keywords": ["Оператор ПВЗ ozon"]}, limit=5
         )
         self.assertEqual(
-            pvz_all4, ["оператор ПВЗ", "пункт выдачи", "Wildberries", "Ozon"]
+            pvz_all,
+            [
+                "менеджер ПВЗ",
+                "оператор ПВЗ",
+                "пункт выдачи",
+                "продавец-кассир",
+                "кладовщик",
+            ],
         )
-        for phrase in pvz_phrases + pvz_all4:
+        for phrase in pvz_phrases + pvz_all:
             self._assert_clean_plain(phrase)
 
         self.assertEqual(
@@ -387,7 +395,13 @@ class TestHhTitleOnlyRelaxation(unittest.TestCase):
             self.assertEqual(params.get("search_field"), "name")
             self.assertNotIn("text.field", params)
             self.assertEqual(params.get("order_by"), "publication_time")
-        expected_phrases = {"Wildberries", "Ozon", "продавец кассир", "администратор"}
+        expected_phrases = {
+            "менеджер ПВЗ",
+            "оператор ПВЗ",
+            "пункт выдачи",
+            "продавец-кассир",
+            "кладовщик",
+        }
         for kind, params in pvz_calls:
             self.assertEqual(params.get("order_by"), "publication_time")
             self.assertEqual(params.get("area"), 64)
@@ -396,8 +410,7 @@ class TestHhTitleOnlyRelaxation(unittest.TestCase):
             for forbidden in ("OR", "(", ")", '"', "site:", "-inurl:"):
                 self.assertNotIn(forbidden, params["text"])
             if kind == "api":
-                # Official HH API triad: everywhere + OR logic so multi-word
-                # phrases never return 0 in regional cities like Irkutsk.
+                # Official HH API triad: everywhere + any logic for broad recall.
                 self.assertEqual(params.get("text.field"), "everywhere")
                 self.assertEqual(params.get("text.logic"), "any")
                 self.assertEqual(params.get("text.period"), "all_time")
@@ -610,6 +623,67 @@ class TestPvzLlmScoringAndGuards(unittest.TestCase):
             self.assertEqual(res, [])
         finally:
             llm_service._chat_json = orig_chat
+
+    def test_pvz_llm_gate_keeps_adjacent_roles_and_rejects_unrelated_trades(self):
+        filters = {"city": "Иркутск", "keywords": ["ПВЗ"]}
+        roles = [
+            ("Оператор ПВЗ", "Пункт выдачи Ozon, выдача заказов"),
+            ("Продавец-кассир", "Работа на кассе в магазине"),
+            ("Комплектовщик заказов", "Подбор и сборка заказов на складе"),
+            ("Сотрудник торгового зала", "Выкладка товара и помощь покупателям"),
+            ("Автомеханик", "Ремонт автомобилей"),
+            ("Водитель", "Перевозка грузов"),
+            ("Сварщик на заводе", "Сварка металлических конструкций"),
+            ("Инженер-технолог", "Контроль производственных процессов"),
+        ]
+        resumes = [
+            {
+                "id": str(index),
+                "title": title,
+                "city": "Иркутск",
+                "about": f"г. Иркутск. {summary}. Обновлено 2026",
+                "resume_url": f"https://hh.ru/resume/{index:016d}",
+                "source": "HH.ru",
+            }
+            for index, (title, summary) in enumerate(roles, start=1)
+        ]
+        captured = {"calls": []}
+
+        async def fake_chat_json(system_prompt, user_content, temperature=0.3):
+            payload = json.loads(user_content)
+            captured["calls"].append(
+                {
+                    "ids": [candidate["id"] for candidate in payload["candidates"]],
+                    "system": system_prompt,
+                }
+            )
+            return json.dumps(
+                {
+                    "candidates": [
+                        {"id": candidate["id"], "score": 9}
+                        for candidate in payload["candidates"]
+                    ]
+                }
+            )
+
+        original_chat = llm_service._chat_json
+        llm_service._chat_json = fake_chat_json
+        try:
+            out = asyncio.run(llm_service.score_resumes(filters, resumes))
+            one_suitable = asyncio.run(
+                llm_service.score_resumes(filters, [resumes[0], *resumes[4:]])
+            )
+        finally:
+            llm_service._chat_json = original_chat
+
+        allowed_ids = {str(i) for i in range(1, 5)}
+        self.assertEqual(len(captured["calls"][0]["ids"]), 8)
+        self.assertEqual(set(captured["calls"][0]["ids"]), {str(i) for i in range(1, 9)})
+        self.assertEqual({candidate["id"] for candidate in out}, allowed_ids)
+        self.assertEqual(len(one_suitable), 1)
+        self.assertEqual(one_suitable[0]["id"], "1")
+        for excluded in ("auto mechanics", "drivers/couriers", "factory/metal workers", "engineers"):
+            self.assertIn(excluded, captured["calls"][0]["system"])
 
     def test_catalog_and_unique_id_guards_unchanged_for_pvz(self):
         # Valid individual resume with relaxed title + PVZ snippet is accepted.
@@ -1635,10 +1709,11 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
         api_calls = []
         web_calls = []
         phrase_ids = {
-            "Wildberries": "1010101010101010",
-            "Ozon": "2020202020202020",
-            "продавец кассир": "3030303030303030",
-            "администратор": "4040404040404040",
+            "менеджер ПВЗ": "1010101010101010",
+            "оператор ПВЗ": "2020202020202020",
+            "пункт выдачи": "3030303030303030",
+            "продавец-кассир": "4040404040404040",
+            "кладовщик": "5050505050505050",
         }
 
         async def fake_fetch_json(session, url, params=None, headers=None, **kw):
@@ -1697,8 +1772,8 @@ class TestPvzSerperPreFilterAndHhFallback(unittest.TestCase):
             hh_parser._parse_web_html = orig_parse
 
         self.assertGreater(len(out), 0)
-        self.assertEqual(len(out), 4)
-        self.assertEqual(len({c["resume_url"] for c in out}), 4)
+        self.assertEqual(len(out), 5)
+        self.assertEqual(len({c["resume_url"] for c in out}), 5)
         self.assertEqual({p["text"] for p in api_calls}, set(phrase_ids))
         self.assertEqual({p["text"] for p in web_calls}, set(phrase_ids))
         for params in api_calls + web_calls:
@@ -2093,7 +2168,7 @@ class TestPvzStrictRoleFit(unittest.TestCase):
         bad_ids = {c["id"] for c in bad}
         self.assertEqual(len(all_items), 8)
         self.assertEqual(len(bad_ids), len(bad))
-        self.assertFalse(common.is_pvz_role_eligible(good[3]))
+        self.assertTrue(common.is_pvz_role_eligible(good[3]))
 
         captured = {}
 

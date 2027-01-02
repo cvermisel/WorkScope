@@ -252,15 +252,14 @@ PVZ_SYNONYMS: tuple[str, ...] = (
     "менеджер по работе с клиентами",
 )
 
-# Clean short phrases (no OR / parentheses / quotes). HH direct PVZ search fans
-# out across all four as separate calls (with text.logic=any on the API) so
-# regional cities like Irkutsk return resumes even when candidates write
-# "Wildberries" or "Ozon" instead of the abbreviation "ПВЗ".
+# Clean short phrases (no OR / parentheses / quotes) for broad PVZ, retail and
+# warehouse recall in regional cities.
 PVZ_PLAIN_PHRASES: tuple[str, ...] = (
+    "менеджер ПВЗ",
     "оператор ПВЗ",
     "пункт выдачи",
-    "Wildberries",
-    "Ozon",
+    "продавец-кассир",
+    "кладовщик",
 )
 
 # Maximum per-candidate profile/summary text length sent to the LLM.
@@ -350,8 +349,7 @@ def pvz_query_role(role: Any = "") -> str:
 def pvz_search_phrases(filters: dict[str, Any], limit: int = 4) -> list[str]:
     """Clean short phrases for direct HH search on PVZ roles.
 
-    Returns up to ``limit`` phrases from ``PVZ_PLAIN_PHRASES``:
-    ``['оператор ПВЗ', 'пункт выдачи', 'Wildberries', 'Ozon']`` for limit >= 4.
+    Returns up to ``limit`` phrases from ``PVZ_PLAIN_PHRASES``.
     Non-PVZ roles never call this function.
     """
     return list(PVZ_PLAIN_PHRASES[: max(1, int(limit or len(PVZ_PLAIN_PHRASES)))])
@@ -666,9 +664,12 @@ _PVZ_UNRELATED_PROFESSION_RE = re.compile(
     r"\bпреподавател(?:ь|я|ю|ем|е|и)\b|"
     r"\bэлектрик(?:а|у|ом|е|и)?\b|\bсантехник(?:а|у|ом|е|и)?\b|\bавтослесар(?:ь|я|ю|ем|е|и)\b|"
     r"\bавтомеханик\w*|\bслесар(?:ь|я|ю|ем|е|и)\b|\bтокар(?:ь|я|ю|ем|е|и)\b|\bмеханик(?:а|у|ом|е|и)?\b|"
+    r"\bинженер\w*|\bметаллург\w*|\bфрезеровщик\w*|\bштамповщик\w*|\bлитейщик\w*|"
+    r"\bрабоч(?:ий|его|ему|им|ем)\s+(?:на\s+)?(?:завод\w*|производств\w*)|"
     r"колл[-\s]?центр\w*|call[-\s]?(?:центр|center)\w*|"
     r"оператор\w*\s+(?:станк\w*|чпу|котельн\w*|погрузчик\w*|экскаватор\w*|"
-    r"трактор\w*|комбайн\w*|кранов\w*|крана\b|краны\b)"
+    r"трактор\w*|комбайн\w*|кранов\w*|крана\b|краны\b|производств\w*|"
+    r"линии?\s+производств\w*)"
     r")",
     re.IGNORECASE,
 )
@@ -710,6 +711,8 @@ _PVZ_COURIER_RE = re.compile(
 # matches via "приемк".
 _PVZ_TRANSFERABLE_RE = re.compile(
     r"(?:продав\w*|кассир\w*|\bкасс[аы]\b|администратор\w*|оператор\w*|кладовщ\w*|"
+    r"комплектовщик\w*|сборщик\w*\s+заказ\w*|сборк\w*\s+заказ\w*|"
+    r"подбор\w*\s+заказ\w*|пикер\w*|выкладк\w*|торгов\w*\s+зал\w*|консультант\w*|"
     r"приемк\w*|прием\w*\s+товар\w*|выдач\w*\s+заказ\w*|пункт\w*\s+выдач\w*|"
     r"менеджер\w*\s+по\s+работе\s+с\s+клиент\w*)",
     re.IGNORECASE,
@@ -782,9 +785,10 @@ def is_pvz_role_eligible(item: dict[str, Any]) -> bool:
     менеджер по работе с клиентами), operator.
 
     Strictly rejected even if their snippet mentions Wildberries/Ozon/маркетплейс:
-    drivers (водитель), couriers without pickup-point work, cooks, builders, IT,
-    B2B / wholesale sales, marketplace seller-account managers (менеджер
-    маркетплейсов / селлеров), and unrelated machine/call-centre operators.
+    drivers (водитель), couriers without pickup-point work, mechanics, factory/
+    metal workers, engineers, cooks, builders, IT, B2B / wholesale sales,
+    marketplace seller-account managers (менеджер маркетплейсов / селлеров), and
+    unrelated machine/call-centre operators.
     """
     if has_pvz_unrelated_role(item):
         return False

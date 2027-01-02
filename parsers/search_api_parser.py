@@ -166,19 +166,20 @@ def build_queries(filters: dict[str, Any]) -> list[tuple[str, int]]:
 
     All queries are plain natural-language keywords for free Serper accounts
     (no ``OR`` / parentheses / quotes / ``site:`` / ``-inurl:`` — Serper free tier
-    answers HTTP 400 on boolean operators). PVZ filters use 4 clean resume-first
-    queries without brand spam that pulls ``/vacancy/`` pages. Non-PVZ queries
-    are unchanged. Results are filtered in Python (``_is_pvz_relevant`` for PVZ,
-    ``_is_relevant`` otherwise). Each entry is ``(query, num)``.
+    answers HTTP 400 on boolean operators). PVZ filters fan out across clean
+    resume-first queries for pickup-point, retail and warehouse roles. Non-PVZ
+    queries are unchanged. Results are filtered in Python (``_is_pvz_relevant``
+    for PVZ, ``_is_relevant`` otherwise). Each entry is ``(query, num)``.
     """
     role = _role_text(filters)
     city = str(filters.get("city") or "").strip()
     if common.is_pvz_filters(filters):
         raw = [
-            f"резюме оператор продавец {city} hh",
-            f"резюме пункт выдачи {city} авито",
-            f"резюме Wildberries Ozon {city} superjob",
-            f"резюме продавец администратор {city} городработ",
+            f"менеджер ПВЗ резюме {city} hh",
+            f"оператор ПВЗ резюме {city} hh",
+            f"пункт выдачи резюме {city} авито",
+            f"продавец-кассир резюме {city} superjob",
+            f"кладовщик резюме {city} городработ",
         ]
         return [(re.sub(r"\s+", " ", q).strip(), SERPER_NUM) for q in raw]
     raw = [

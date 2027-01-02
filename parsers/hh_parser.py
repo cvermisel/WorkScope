@@ -44,9 +44,15 @@ ORDER_BY_FRESH = "publication_time"
 # merely mention the words somewhere in the body. PVZ roles relax this below.
 SEARCH_FIELD_NAME = "name"
 
-# Broad retail terms let HH return regional resumes even when candidates do not
-# mention ПВЗ explicitly.
-PVZ_SEARCH_PHRASES = ("Wildberries", "Ozon", "продавец кассир", "администратор")
+# Separate plain phrases let HH return regional pickup-point, retail and
+# warehouse candidates when a city has few resumes explicitly titled "ПВЗ".
+PVZ_SEARCH_PHRASES = (
+    "менеджер ПВЗ",
+    "оператор ПВЗ",
+    "пункт выдачи",
+    "продавец-кассир",
+    "кладовщик",
+)
 
 # Official HH JSON API /resumes field-scope triad (text.field / text.logic /
 # text.period — HH ignores the web-only ``search_field`` query argument).

@@ -1192,8 +1192,9 @@ async def _collect_pvz_pool(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """PVZ-only collection: Serper first, HH-fallback top-up to a 6-8 pool.
 
-    Serper queries run via ``search_api_parser.search_resumes`` (looked up on the
-    module so callers/tests can monkeypatch it). Whenever Serper yields fewer
+    Broad Serper and HH role phrases run independently; occupation eligibility
+    is intentionally deferred until PVZ scoring so the pool retains transferable
+    warehouse and retail profiles. Whenever Serper yields fewer
     than ``PVZ_HH_FALLBACK_TRIGGER`` raw resumes (or fewer than 6 survive basic
     dedup/quality screening), ``hh_parser.search_resumes`` runs as ``HH-fallback``
     to top the pool up to ``PVZ_POOL_TARGET`` (6-8) distinct candidates. Non-PVZ

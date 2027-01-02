@@ -229,16 +229,21 @@ _PVZ_SCORE_SYSTEM_ADDENDUM = (
     "warehouse or retail shift role. Return up to 4 strongest suitable candidates "
     "from the whole pool, never more. When at least 3 suitable profiles exist, "
     "return the top 3 or 4; return fewer only when fewer genuinely suitable profiles "
-    "exist. Rank direct PVZ, Wildberries, Ozon and order-"
-    "pickup experience highest (8-10). Also consider transferable frontline retail "
-    "and warehouse experience, including cashier work, goods receiving, stocking, "
-    "order handling and in-store customer service; suitable transferable candidates "
-    "may score 5-8, and 5 is an acceptable score. Do not require an exact title or "
-    "PVZ keyword, or apply rigid age, salary or freshness cutoffs when judging "
-    "frontline suitability; use the profile evidence and employer filters to rank "
-    "the candidates. Exclude corporate/office managers, B2B/sales managers and "
-    "executives, and never include them as fallback candidates. Do not pad the "
-    "shortlist with candidates who are not suitable for hands-on shift work."
+    "exist. Only include (1) direct PVZ / Wildberries / Ozon / order-pickup workers, "
+    "(2) warehouse and order-picking workers, or (3) retail sales, cashier and "
+    "customer-facing shop-floor workers. Rank direct PVZ experience first (8-10), "
+    "then relevant warehouse/order-picking and retail experience, including cashier "
+    "work, goods receiving, stocking and order handling; suitable transferable "
+    "candidates may score 5-8, and 5 is an acceptable score. A PVZ manager or "
+    "operator is frontline. Exclude corporate/office managers, B2B/sales managers "
+    "and executives. Strictly exclude unrelated professions even when they are "
+    "the only profiles left: auto mechanics, drivers/couriers without pickup-point "
+    "work, factory/metal workers (including welders, machinists and production-line "
+    "operators), engineers, and other trades unrelated to hands-on PVZ, warehouse "
+    "or retail work. Do not require an exact title or PVZ keyword, or apply rigid "
+    "age, salary or freshness cutoffs when judging frontline suitability; use the "
+    "profile evidence and employer filters to rank the candidates. Never pad the "
+    "shortlist with an unrelated candidate."
 )
 
 
@@ -808,6 +813,12 @@ async def score_resumes(
         # Keep the model's PVZ shortlist even when its scores are below the
         # generic partial-candidate threshold; the prompt handles PVZ relevance.
         if pvz_mode:
+            if not common.is_pvz_role_eligible(resume):
+                logger.info(
+                    "PVZ relevance: dropped unrelated candidate id=%s",
+                    item.get("id"),
+                )
+                continue
             if (
                 common.has_pvz_garbage_markers(resume)
                 or _is_banned_resume_url(resume)
